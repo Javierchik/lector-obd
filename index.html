@@ -125,7 +125,7 @@ const withTimeout = (promise, ms, what) => {
 /* ---------- Sesión y registro ---------- */
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
-  session = {format: 'obd-session-1', page: 7, demo, started: new Date().toISOString(), adapter: {}, vin: null,
+  session = {format: 'obd-session-1', page: 8, demo, started: new Date().toISOString(), adapter: {}, vin: null,
     supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, modules: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
@@ -437,7 +437,7 @@ function renderScan() {
    14 (borrar), 27 (seguridad), 2E (escribir), 2F (accionar) ni 31 (rutinas). */
 const READ_ONLY = ['3E', '19', '18', '22', '21', '1A'];
 const MODULES = {'7E0': 'Motor', '7E1': 'Transmisión', '7D1': 'ABS y estabilidad', '7D2': 'Airbag', '7D4': 'Dirección eléctrica', '7D0': 'Radar frontal', '7C4': 'Cámara frontal',
-  '780': 'Radio y pantalla', '796': 'Cámara', '7A1': 'Puerta del conductor', '7A2': 'Puerta del pasajero', '7B7': 'Punto ciego',
+  '780': 'Radio y pantalla', '796': 'Cámara', '7A1': 'Puerta del conductor', '7A2': 'Puerta del pasajero', '7B7': 'Punto ciego izquierdo', '7C3': 'Detector de ocupante del pasajero',
   '7A0': 'Carrocería', '7A5': 'Llave inteligente', '7C6': 'Tablero', '7B3': 'Climatización', '770': 'Caja de fusibles inteligente'};
 const range = (from, to) => Array.from({length: to - from + 1}, (_, i) => (from + i).toString(16).toUpperCase().padStart(4, '0'));
 const IDENT = ['F100', 'F187', 'F18B', 'F18C', 'F190', 'F191', 'F193', 'F195', 'F197', 'F1A0'];
@@ -445,10 +445,10 @@ const IDENT = ['F100', 'F187', 'F18B', 'F18C', 'F190', 'F191', 'F193', 'F195', '
 const DATA = [range(0x0100, 0x010A), range(0xB001, 0xB006), range(0xBC01, 0xBC0A), range(0xC001, 0xC002), range(0xC00B, 0xC00B), range(0xE001, 0xE00A)];
 // Los que ya contestaron en este carro, con los de seguridad primero.
 const FIRST = ['7D1', '7D2', '7D4', '7C6', '7E0', '7E1', '7A0', '7A5', '770', '7B7', '7C3', '783', '780', '796', '7A1', '7A2', '7B3', '750'];
-// Barrido amplio por módulo. El airbag queda fuera: no compensa insistirle con miles de consultas.
+// Barrido amplio por módulo. El airbag y su detector de ocupante quedan fuera: no compensa insistirle con miles de consultas.
 const DEEP = [['22', [[0x0100, 0x01FF], [0xB000, 0xB0FF], [0xBC00, 0xBCFF], [0xC000, 0xC0FF], [0xE000, 0xE0FF], [0xF100, 0xF1FF]].flatMap(([a, b]) => range(a, b))],
   ['21', Array.from({length: 255}, (_, k) => hex2(k + 1))]];
-const NO_DEEP = ['7D2'];
+const NO_DEEP = ['7D2', '7C3'];
 let paused = false, pollIdle = true, quietLog = false, stopDeep = false;
 // Respuesta del módulo a una lectura: {data} si contestó, {nrc} si la rechazó, null si calló.
 async function query(addr, cmd) {
@@ -486,16 +486,17 @@ async function exclusive(task) {
   for (const id of ['findMods', 'reread', 'rescan', 'share', 'copy', 'download']) $(id).disabled = true;
   $('status').textContent = 'Leyendo módulos: todavía no copies los datos';
   showModules();
-  let timeouts = 0;
+  let timeouts = 0, stopped = null;
+  heard = 0;
   const safe = async (addr, cmd) => {
     if (elm !== mine) throw new Error('Desconectado');
-    try { const x = await query(addr, cmd); timeouts = 0; return x; }
+    try { const x = await query(addr, cmd); timeouts = 0; if (x) heard++; return x; }
     catch (e) { if (mine.dead || ++timeouts > 3) throw e; return null; }
   };
   try {
     while (!pollIdle) { if (mine.dead) throw new Error('Desconectado'); await sleep(50); }
     await task(safe, note, $('modBar'));
-  } catch (e) { log(`módulos: ${e.message}`); }
+  } catch (e) { stopped = e.message; log(`módulos: ${e.message}`); if (session.modules && !session.modules.complete) session.modules.stopped = stopped; }
   quietLog = false;
   if (elm === mine && !mine.dead) {
     // Reinicia el adaptador para quitar los filtros antes de volver a los sensores.
@@ -508,13 +509,20 @@ async function exclusive(task) {
   paused = false; $('modBar').hidden = true; showModules(); keep();
   for (const id of ['share', 'copy', 'download']) $(id).disabled = false;
   nextSend = 0;
-  if (elm === mine) $('status').textContent = 'Lectura de módulos terminada. Ya puedes copiar los datos.';
+  if (elm === mine) $('status').textContent = stopped ? `Lectura de módulos incompleta: ${stopped}` : 'Lectura de módulos terminada. Ya puedes copiar los datos.';
   if (elm === mine) for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = false;
 }
 // El control de flujo debe ir al módulo elegido; sin esto se cortan las respuestas largas.
 async function aim(addr) {
   const from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
   for (const c of ['ATST64', `ATSH${addr}`, `ATCRA${from}`, `ATFCSH${addr}`, 'ATFCSD300000', 'ATFCSM1']) await elm.send(c);
+}
+// Un módulo callado puede ser normal; si tampoco contesta el motor, el carro se apagó.
+let heard = 0;
+async function stillThere(addr, safe) {
+  if (await safe(addr, '3E00')) return true;
+  if (addr !== '7E0') { await aim('7E0'); if (await safe('7E0', '3E00')) return false; }
+  throw new Error('el carro dejó de responder. Enciéndelo y repite la búsqueda.');
 }
 const deepRead = addr => exclusive(async (safe, note) => {
   const m = session.modules.found[addr], total = DEEP.reduce((n, [, ids]) => n + ids.length, 0);
@@ -532,6 +540,7 @@ const deepRead = addr => exclusive(async (safe, note) => {
         const x = await safe(addr, service + id);
         if (x?.data) { m.data[service + id] = x.data.slice(1 + id.length / 2).map(hex2).join(''); news++; }
         silent = x ? 0 : silent + 1;
+        if (silent === 8 && !await stillThere(addr, safe)) throw new Error('el módulo dejó de responder.');
         if (x?.nrc === 0x11 || silent === 8) break;
       }
       done += ids.length;
@@ -559,7 +568,10 @@ const findModules = () => exclusive(async (safe, note, bar) => {
   const each = async (list, what, from, to, task) => {
     for (const [i, addr] of list.entries()) {
       note(`${what}: ${label(addr)}, ${i + 1} de ${list.length}…`); bar.value = from + (to - from) * i / list.length;
-      await aim(addr); await task(addr, out.found[addr]); showModules(); keep();
+      const before = heard, m = out.found[addr];
+      await aim(addr); await task(addr, m);
+      m.read = heard > before || await stillThere(addr, safe);
+      showModules(); keep();
     }
   };
   const readAll = async (hits, a, b, c) => {
@@ -611,12 +623,12 @@ function showModules() {
   const out = session?.modules;
   if (!out) { $('mods').replaceChildren(); return; }
   const list = Object.entries(out.found);
-  if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda terminada' : 'La búsqueda se interrumpió y quedó incompleta'}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
+  if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda terminada' : `Búsqueda incompleta${out.stopped ? `, ${out.stopped.replace(/\.$/, '')}` : ''}`}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
   $('mods').replaceChildren(...list.map(([addr, m]) => {
     const li = document.createElement('li'), title = document.createElement('strong');
     title.textContent = `${m.name || 'Módulo'} (${addr})`; li.append(title);
     const line = (text, cls) => { const d = document.createElement('div'); d.textContent = text; if (cls) d.className = cls; li.append(d); };
-    if (!m.codes) line('No entregó sus códigos.', 'soft');
+    if (!m.codes) line(m.read ? 'No entregó sus códigos.' : 'Sin leer.', 'soft');
     else if (!m.codes.length) line('Sin códigos activos, pendientes ni guardados.');
     else m.codes.forEach(c => { line(c.code, 'code'); line(c.kwp ? `Estado ${hex2(c.status)}` : [c.status & 1 && 'activo', c.status & 4 && 'pendiente', c.status & 8 && 'confirmado'].filter(Boolean).join(', '), 'soft'); });
     line(`${Object.keys(m.ident).length} identificaciones y ${Object.keys(m.data).length} bloques de datos`, 'soft');
