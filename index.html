@@ -86,6 +86,7 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
   <h2>Otros módulos del carro</h2>
   <p id="modNote" class="soft">Busca ABS, airbag, carrocería, tablero y otros, y lee sus códigos, versiones y datos. Tarda unos minutos y pausa los sensores en vivo. Hazlo estacionado, en P y con la pantalla encendida.</p>
   <button id="findMods" disabled>Buscar módulos</button>
+  <button id="stopDeep" hidden>Detener la búsqueda profunda</button>
   <ul id="mods"></ul>
 
   <h2>Guardar la sesión</h2>
@@ -112,7 +113,7 @@ const withTimeout = (promise, ms, what) => {
 /* ---------- Sesión y registro ---------- */
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
-  session = {format: 'obd-session-1', page: 4, demo, started: new Date().toISOString(), adapter: {}, vin: null,
+  session = {format: 'obd-session-1', page: 5, demo, started: new Date().toISOString(), adapter: {}, vin: null,
     supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, modules: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
@@ -236,7 +237,7 @@ class Elm {
       await withTimeout(this.link.write(cmd + '\r'), ms, 'Escritura');
       const r = await withTimeout(reply, ms, cmd || 'Adaptador');
       const lines = r.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && l !== cmd);
-      if (!polling || !/^01/.test(cmd)) log(`${cmd || '(retorno)'} -> ${lines.join(' | ')}`);
+      if (!quietLog && (!polling || !/^01/.test(cmd))) log(`${cmd || '(retorno)'} -> ${lines.join(' | ')}`);
       return lines;
     } finally { this.wait = null; }
   }
@@ -427,8 +428,12 @@ const MODULES = {'7E0': 'Motor', '7E1': 'Transmisión', '7D1': 'ABS y estabilida
   '7A0': 'Carrocería', '7A5': 'Llave inteligente', '7C6': 'Tablero', '7B3': 'Climatización', '770': 'Caja de fusibles inteligente'};
 const range = (from, to) => Array.from({length: to - from + 1}, (_, i) => (from + i).toString(16).toUpperCase().padStart(4, '0'));
 const IDENT = ['F100', 'F187', 'F18B', 'F18C', 'F190', 'F191', 'F193', 'F195', 'F197', 'F1A0'];
-const DATA = [...range(0x0100, 0x010A), ...range(0xB001, 0xB006), ...range(0xC001, 0xC00F), ...range(0xE001, 0xE00A)];
-let paused = false, pollIdle = true;
+const DATA = [...range(0x0100, 0x010A), ...range(0xB001, 0xB006), ...range(0xBC01, 0xBC0A), ...range(0xC001, 0xC00F), ...range(0xE001, 0xE00A)];
+// Barrido amplio por módulo. El airbag queda fuera: no compensa insistirle con miles de consultas.
+const DEEP = [['22', [[0x0100, 0x01FF], [0xB000, 0xB0FF], [0xBC00, 0xBCFF], [0xC000, 0xC0FF], [0xE000, 0xE0FF], [0xF100, 0xF1FF]].flatMap(([a, b]) => range(a, b))],
+  ['21', Array.from({length: 255}, (_, k) => hex2(k + 1))]];
+const NO_DEEP = ['7D2'];
+let paused = false, pollIdle = true, quietLog = false, stopDeep = false;
 // Respuesta del módulo a una lectura: {data} si contestó, {nrc} si la rechazó, null si calló.
 async function query(addr, cmd) {
   if (!READ_ONLY.includes(cmd.slice(0, 2))) throw new Error(`Servicio no permitido: ${cmd}`);
@@ -443,7 +448,8 @@ async function query(addr, cmd) {
   }
   return {nrc: 0x78};
 }
-async function findModules() {
+// Pausa los sensores, corre la tarea con el adaptador para ella sola y lo devuelve a su estado normal.
+async function exclusive(task) {
   if (!elm || scanning || paused) return;
   if (session.demo) { $('modNote').textContent = 'La demostración no incluye otros módulos.'; return; }
   if (headerLen !== 3) { $('modNote').textContent = 'Esta búsqueda no admite el tipo de red de este carro.'; return; }
@@ -453,8 +459,7 @@ async function findModules() {
   if (speed !== 0) { note('No empecé la búsqueda: necesito confirmar que el carro está detenido.'); return; }
   paused = true;
   for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = true;
-  const out = {at: new Date().toISOString(), complete: false, found: {}};
-  session.modules = out;
+  showModules();
   let timeouts = 0;
   const safe = async (addr, cmd) => {
     if (elm !== mine) throw new Error('Desconectado');
@@ -462,7 +467,51 @@ async function findModules() {
     catch (e) { if (mine.dead || ++timeouts > 3) throw e; return null; }
   };
   try {
-    while (!pollIdle) await sleep(50);
+    while (!pollIdle) { if (mine.dead) throw new Error('Desconectado'); await sleep(50); }
+    await task(safe, note);
+  } catch (e) { log(`módulos: ${e.message}`); }
+  quietLog = false;
+  if (elm === mine && !mine.dead) {
+    // Reinicia el adaptador para quitar los filtros antes de volver a los sensores.
+    try {
+      await elm.send('ATZ', 8000);
+      for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH1', `ATSP${session.adapter.protocol}`]) await elm.send(c);
+      await elm.send('0100', 30000);
+    } catch (e) { log(`reinicio: ${e.message}`); if (elm === mine) notice('El adaptador no volvió a los sensores. Desconecta y conecta otra vez.'); }
+  }
+  paused = false; showModules(); keep();
+  if (elm === mine) for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = false;
+}
+// El control de flujo debe ir al módulo elegido; sin esto se cortan las respuestas largas.
+async function aim(addr) {
+  const from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
+  for (const c of ['ATST64', `ATSH${addr}`, `ATCRA${from}`, `ATFCSH${addr}`, 'ATFCSD300000', 'ATFCSM1']) await elm.send(c);
+}
+const deepRead = addr => exclusive(async (safe, note) => {
+  const m = session.modules.found[addr], total = DEEP.reduce((n, [, ids]) => n + ids.length, 0);
+  let done = 0, news = 0;
+  stopDeep = false; $('stopDeep').hidden = false; m.deep = 'incompleta';
+  try {
+    await aim(addr);
+    quietLog = true;
+    for (const [service, ids] of DEEP) {
+      let silent = 0;
+      for (const [k, id] of ids.entries()) {
+        if (stopDeep) return;
+        if (k % 10 === 0) note(`Búsqueda profunda en ${m.name || addr}: ${done + k} de ${total}. Datos nuevos: ${news}.`);
+        if (service + id in m.data || service + id in m.ident) continue;
+        const x = await safe(addr, service + id);
+        if (x?.data) { m.data[service + id] = x.data.slice(1 + id.length / 2).map(hex2).join(''); news++; }
+        silent = x ? 0 : silent + 1;
+        if (x?.nrc === 0x11 || silent === 8) break;
+      }
+      done += ids.length;
+    }
+    m.deep = 'completa';
+  } finally { $('stopDeep').hidden = true; }
+});
+const findModules = () => exclusive(async (safe, note) => {
+    const out = session.modules = {at: new Date().toISOString(), complete: false, found: {}};
     for (const c of ['ATST19', 'ATCF700', 'ATCM700']) await elm.send(c);
     const addrs = Array.from({length: 256}, (_, i) => 0x700 + i).filter(a => !(a & 8) && a < 0x7F0).map(a => a.toString(16).toUpperCase());
     for (const [i, addr] of addrs.entries()) {
@@ -471,13 +520,11 @@ async function findModules() {
       const hit = await safe(addr, '3E00');
       if (hit) out.found[addr] = {name: MODULES[addr] || null, codes: null, ident: {}, data: {}};
     }
-    await elm.send('ATST64');
     const list = Object.keys(out.found);
     for (const [i, addr] of list.entries()) {
-      const m = out.found[addr], from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
+      const m = out.found[addr];
       const say = what => note(`Módulo ${i + 1} de ${list.length} (${m.name || addr}): ${what}…`);
-      // El control de flujo debe ir al módulo elegido; sin esto se cortan las respuestas largas.
-      for (const c of [`ATSH${addr}`, `ATCRA${from}`, `ATFCSH${addr}`, 'ATFCSD300000', 'ATFCSM1']) await elm.send(c);
+      await aim(addr);
       say('códigos');
       let x = await safe(addr, '1902FF');
       if (x?.data) {
@@ -508,21 +555,10 @@ async function findModules() {
       showModules(); keep();
     }
     out.complete = true;
-  } catch (e) { log(`módulos: ${e.message}`); }
-  if (elm === mine && !mine.dead) {
-    // Reinicia el adaptador para quitar los filtros antes de volver a los sensores.
-    try {
-      await elm.send('ATZ', 8000);
-      for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH1', `ATSP${session.adapter.protocol}`]) await elm.send(c);
-      await elm.send('0100', 30000);
-    } catch (e) { log(`reinicio: ${e.message}`); if (elm === mine) notice('El adaptador no volvió a los sensores. Desconecta y conecta otra vez.'); }
-  }
-  paused = false; showModules(); keep();
-  if (elm === mine) for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = false;
-}
+});
 function showModules() {
-  const out = session.modules;
-  if (!out) return;
+  const out = session?.modules;
+  if (!out) { $('mods').replaceChildren(); return; }
   const list = Object.entries(out.found);
   if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda completa' : 'Búsqueda interrumpida'}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
   $('mods').replaceChildren(...list.map(([addr, m]) => {
@@ -533,6 +569,10 @@ function showModules() {
     else if (!m.codes.length) line('Sin códigos activos, pendientes ni guardados.');
     else m.codes.forEach(c => { line(c.code, 'code'); line(c.kwp ? `Estado ${hex2(c.status)}` : [c.status & 1 && 'activo', c.status & 4 && 'pendiente', c.status & 8 && 'confirmado'].filter(Boolean).join(', '), 'soft'); });
     line(`${Object.keys(m.ident).length} identificaciones y ${Object.keys(m.data).length} bloques de datos`, 'soft');
+    if (!NO_DEEP.includes(addr)) {
+      if (m.deep) line(`Búsqueda profunda ${m.deep}`, 'soft');
+      const b = document.createElement('button'); b.textContent = 'Buscar más datos (unos minutos)'; b.dataset.addr = addr; b.disabled = !elm || paused || scanning; b.onclick = () => deepRead(addr); li.append(b);
+    }
     return li;
   }));
 }
@@ -704,6 +744,7 @@ async function decodeVin() {
 function setUi(on) {
   for (const id of ['connect', 'any', 'demo']) $(id).hidden = on;
   $('stop').hidden = !on; $('reread').disabled = !on; $('rescan').disabled = $('findMods').disabled = !on || scanning || paused;
+  showModules();
   const has = !!session?.log.length;
   for (const id of ['share', 'copy', 'download']) $(id).disabled = !has;
 }
@@ -794,6 +835,7 @@ $('stop').onclick = disconnect;
 $('decode').onclick = decodeVin;
 $('rescan').onclick = scan;
 $('findMods').onclick = findModules;
+$('stopDeep').onclick = () => { stopDeep = true; };
 $('reread').onclick = async () => { $('reread').disabled = $('findMods').disabled = true; await readCodes().then(readFreeze).then(() => readMisfire(true)).catch(e => notice(e.message)); $('reread').disabled = !elm; $('findMods').disabled = !elm || scanning; };
 try {
   const old = JSON.parse(localStorage.getItem('obd-last'));
