@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Lector OBD</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#141416);--ink:light-dark(#17171a,#f3f3f5);--soft:light-dark(#5c5c66,#a9a9b4);--line:light-dark(#dcdce2,#34343b);--panel:light-dark(#f3f3f6,#1f1f24);--red:light-dark(#b3142a,#ff6b7d);--btn:#b3142a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif;overflow-x:clip}
+header{background:#17171a;color:#fff;padding:18px 16px 22px}
+main,.in{max-width:720px;margin:auto}
+main{padding:0 16px 48px}
+h1{font-size:22px;margin:0;line-height:1.2}
+h2{font-size:20px;margin:30px 0 8px}
+p{margin:8px 0}
+.soft{color:var(--soft);font-size:14px}
+#status{color:#d0d0d8;min-height:24px;margin:4px 0 14px}
+.dials{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.dials b{display:block;font-size:clamp(44px,15vw,76px);line-height:1;font-variant-numeric:tabular-nums}
+.dials span{color:#d0d0d8;font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
+button{font:inherit;font-weight:600;min-height:46px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button.main{background:var(--btn);border-color:var(--btn);color:#fff}
+button:disabled{opacity:.45}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #4a90ff;outline-offset:2px}
+a{color:var(--red)}
+#demoTag,#notice{background:var(--btn);color:#fff;padding:10px 16px}
+#notice p{margin:0}
+dl{margin:0;display:grid;grid-template-columns:1fr auto;column-gap:12px}
+dt,dd{margin:0;padding:9px 0;border-bottom:1px solid var(--line)}
+dd{text-align:right;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+dd small{display:block;font-weight:400;color:var(--soft);font-size:13px}
+.code{font-size:22px;font-weight:700;color:var(--red)}
+ul{list-style:none;padding:0;margin:0}li{padding:9px 0;border-bottom:1px solid var(--line)}
+pre{background:var(--panel);padding:12px;border-radius:10px;font-size:13px;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+summary{min-height:44px;padding:10px 0;font-weight:600}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="demoTag" hidden><div class="in">Demostración: estos datos son simulados, no son de tu carro.</div></div>
+<div id="notice" role="alert" hidden><div class="in"><p id="noticeText"></p></div></div>
+<header><div class="in">
+  <h1>Lector OBD</h1>
+  <div id="status" role="status">Sin conexión</div>
+  <div class="dials"><div><b id="rpm">–</b><span>rpm</span></div><div><b id="speed">–</b><span>km/h</span></div></div>
+</div></header>
+<main>
+  <div class="row">
+    <button class="main" id="connect">Conectar</button>
+    <button id="any">Ver todos los dispositivos</button>
+    <button id="stop" hidden>Desconectar</button>
+    <button id="demo">Ver demostración</button>
+  </div>
+  <p class="soft">Conecta el Veepeak y pon el carro en contacto o encendido. No hace falta emparejarlo en los ajustes de Bluetooth. Úsalo estacionado, o que lo maneje un acompañante. La página solo lee: no borra códigos ni cambia nada en el carro.</p>
+
+  <h2>Códigos de falla</h2>
+  <div id="codes"><p class="soft">Aparecen al conectar.</p></div>
+  <button id="reread" disabled>Leer códigos otra vez</button>
+
+  <h2>Vehículo</h2>
+  <dl id="car"><dt>VIN</dt><dd id="vin">–</dd></dl>
+  <div class="row"><button id="decode" disabled>Consultar el VIN en NHTSA</button></div>
+  <p class="soft" id="decodeNote">Al tocarlo, el VIN se envía a vPIC, la base pública de NHTSA.</p>
+
+  <h2>Sensores en vivo</h2>
+  <dl id="sensors"><dt class="soft">Aparecen al conectar.</dt><dd></dd></dl>
+
+  <h2>Guardar la sesión</h2>
+  <p id="count" class="soft">Todavía no hay datos.</p>
+  <div class="row">
+    <button class="main" id="share" disabled>Compartir archivo</button>
+    <button id="copy" disabled>Copiar datos</button>
+    <button id="download" disabled>Descargar</button>
+  </div>
+  <p class="soft">El archivo incluye el VIN y el registro completo. Compártelo solo con quien quieras.</p>
+
+  <details><summary>Registro técnico</summary><pre id="log"></pre></details>
+</main>
+<script>
+{
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const withTimeout = (promise, ms, what) => {
+  let t;
+  return Promise.race([promise, new Promise((_, no) => t = setTimeout(() => no(new Error(`${what}: sin respuesta en ${ms / 1000} s`)), ms))])
+    .finally(() => clearTimeout(t));
+};
+
+/* ---------- Sesión y registro ---------- */
+let session, polling = false, elm = null, busy = false, lastBuilt = 0;
+function newSession(demo) {
+  session = {format: 'obd-session-1', demo, started: new Date().toISOString(), adapter: {}, vin: null,
+    supported: {}, codes: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
+}
+const t0 = () => Date.now() - Date.parse(session.started);
+function log(text) {
+  if (!session) return;
+  // El registro de arranque y diagnóstico es lo valioso: se corta al llenarse, no se rota.
+  if (session.log.length < 3000) session.log.push(`${t0()} ${text}`);
+  const now = Date.now();
+  if (now - lastBuilt > 500) { lastBuilt = now; $('log').textContent = session.log.slice(-200).join('\n'); }
+}
+const status = text => { $('status').textContent = text; log(`# ${text}`); };
+function notice(text) { $('notice').hidden = !text; $('noticeText').textContent = text || ''; if (text) log(`! ${text}`); }
+
+/* ---------- Transporte Bluetooth LE ---------- */
+const uuid = short => `0000${short}-0000-1000-8000-00805f9b34fb`;
+const SERVICES = [uuid('fff0'), uuid('ffe0'), uuid('18f0'), uuid('ffe5'), uuid('ffb0'),
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2', '6e400001-b5a3-f393-e0a9-e50e24dcca9e', '49535343-fe7d-4ae5-8fa9-9fafd205e455'];
+
+async function openBluetooth(showAll) {
+  // requestDevice debe ser la primera espera: el navegador exige que venga del toque.
+  const device = await navigator.bluetooth.requestDevice(showAll
+    ? {acceptAllDevices: true, optionalServices: SERVICES}
+    : {filters: [{namePrefix: 'VEEPEAK'}, {namePrefix: 'Veepeak'}, {namePrefix: 'OBD'}, {services: [SERVICES[0]]}], optionalServices: SERVICES});
+  session.adapter.name = device.name || '(sin nombre)';
+  status(`Conectando con ${session.adapter.name}…`);
+  const link = {onData: null, onClose: null};
+  let closed = false;
+  device.addEventListener('gattserverdisconnected', () => { if (!closed) { closed = true; link.onClose?.(); } });
+  link.close = () => { closed = true; try { device.gatt.disconnect(); } catch {} };
+  try {
+    const server = await withTimeout(device.gatt.connect(), 20000, 'Conexión Bluetooth');
+    // Se pide cada servicio por su nombre: listar todos puede colgarse con algunos adaptadores.
+    for (const id of SERVICES) {
+      let chars;
+      try {
+        const service = await withTimeout(server.getPrimaryService(id), 8000, `Servicio ${id.slice(4, 8)}`);
+        chars = await withTimeout(service.getCharacteristics(), 10000, 'Características');
+      } catch (e) { log(`servicio ${id}: ${e.message || e}`); if (!device.gatt.connected) throw new Error('El adaptador se desconectó.'); continue; }
+      const flags = c => ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(p => c.properties[p]);
+      log(`servicio ${id}: ${chars.map(c => `${c.uuid} [${flags(c)}]`).join('; ')}`);
+      const rx = chars.find(c => c.properties.notify) || chars.find(c => c.properties.indicate);
+      const canWrite = c => c.properties.write || c.properties.writeWithoutResponse;
+      const tx = chars.find(c => canWrite(c) && c !== rx) || chars.find(canWrite);
+      if (!rx || !tx) continue;
+      const text = new TextDecoder();
+      rx.addEventListener('characteristicvaluechanged', e => link.onData?.(text.decode(e.target.value)));
+      await withTimeout(rx.startNotifications(), 12000, 'Notificaciones');
+      Object.assign(session.adapter, {service: id, notify: rx.uuid, write: tx.uuid});
+      link.write = async str => {
+        const bytes = new TextEncoder().encode(str);
+        for (let i = 0; i < bytes.length; i += 20) {
+          const part = bytes.slice(i, i + 20);
+          if (tx.properties.write && tx.writeValueWithResponse) await tx.writeValueWithResponse(part);
+          else if (tx.properties.writeWithoutResponse && tx.writeValueWithoutResponse) await tx.writeValueWithoutResponse(part);
+          else await tx.writeValue(part);
+        }
+      };
+      return link;
+    }
+    throw new Error('Se conectó, pero no encontré el canal de datos del adaptador. Copia los datos de la sesión y pásamelos.');
+  } catch (e) { link.close(); throw e; }
+}
+
+/* ---------- Demostración ---------- */
+function openDemo() {
+  const link = {onData: null, close() { this.onData = null; }};
+  session.adapter.name = 'Simulador';
+  const wave = (lo, hi, s) => Math.round(lo + (hi - lo) * (.5 + .5 * Math.sin(Date.now() / s)));
+  const h = (n, w = 2) => n.toString(16).toUpperCase().padStart(w, '0');
+  const sf = body => `7E8${h(body.length / 2)}${body}`;
+  const live = {'0104': () => h(wave(50, 110, 900)), '0105': () => h(130), '0106': () => h(131), '0107': () => h(126), '010C': () => h(wave(2700, 9000, 1500), 4),
+    '010D': () => h(wave(20, 80, 2500)), '010F': () => h(68), '0111': () => h(wave(35, 90, 900)), '012F': () => h(160), '0142': () => h(14100, 4)};
+  const fixed = {ATZ: 'ELM327 v1.4b', ATDPN: 'A6', ATRV: '14.1V', '0100': sf('41001E1A8001'), '0120': sf('412000020001'), '0140': sf('414040000000'),
+    '0101': sf('410181076504'), '03': sf('43010171'), '07': sf('4700'), '0A': sf('4A00'),
+    '0902': '7E8101449020144454D\r7E82130303030303030\r7E82230303030303030'};
+  link.write = async str => {
+    const c = str.trim();
+    const body = fixed[c] ?? (live[c] ? sf(`41${c.slice(2)}${live[c]()}`) : c.startsWith('AT') ? 'OK' : 'NO DATA');
+    setTimeout(() => link.onData?.(`${body}\r\r>`), 40);
+  };
+  return link;
+}
+
+/* ---------- ELM327: una orden a la vez, cada respuesta termina en ">" ---------- */
+class Elm {
+  constructor(link) {
+    this.link = link; this.buf = ''; this.wait = null; this.queue = Promise.resolve(); this.dead = false;
+    link.onData = s => {
+      this.buf += s.replace(/\0/g, '');
+      const end = this.buf.indexOf('>');
+      if (end < 0) return;
+      const reply = this.buf.slice(0, end);
+      this.buf = this.buf.slice(end + 1);
+      const w = this.wait; this.wait = null;
+      w?.ok(reply);
+    };
+    link.onClose = () => { this.fail(new Error('Se perdió la conexión con el adaptador.')); onLost(); };
+  }
+  fail(e) { this.dead = true; const w = this.wait; this.wait = null; w?.no(e); }
+  send(cmd, ms = 6000) {
+    const job = this.queue.then(() => this.exchange(cmd, ms));
+    this.queue = job.catch(() => {});
+    return job;
+  }
+  async exchange(cmd, ms) {
+    if (this.dead) throw new Error('Sin conexión.');
+    try { return await this.raw(cmd, ms); }
+    catch (e) {
+      // Tras un silencio, un retorno interrumpe la orden para que su respuesta tardía no se mezcle.
+      if (!this.dead) { log(`${cmd} -> ${e.message}`); await this.raw('', 2000).catch(() => {}); }
+      throw e;
+    }
+  }
+  async raw(cmd, ms) {
+    this.buf = '';
+    // Se escucha antes de escribir: la respuesta puede llegar antes de que termine la escritura.
+    const reply = new Promise((ok, no) => this.wait = {ok, no});
+    reply.catch(() => {});
+    try {
+      await withTimeout(this.link.write(cmd + '\r'), ms, 'Escritura');
+      const r = await withTimeout(reply, ms, cmd || 'Adaptador');
+      const lines = r.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && l !== cmd);
+      if (!polling || !/^01/.test(cmd)) log(`${cmd || '(retorno)'} -> ${lines.join(' | ')}`);
+      return lines;
+    } finally { this.wait = null; }
+  }
+}
+
+/* ---------- Protocolo: tramas CAN con cabecera -> mensajes por módulo ---------- */
+let headerLen = 3;
+function messages(lines) {
+  const open = {}, done = [];
+  for (const line of lines) {
+    const hex = line.replace(/\s/g, '').toUpperCase();
+    if (!/^[0-9A-F]+$/.test(hex) || hex.length < headerLen + 2) continue;
+    const ecu = hex.slice(0, headerLen);
+    const d = hex.slice(headerLen).match(/../g).map(x => parseInt(x, 16));
+    const type = d[0] >> 4;
+    if (type === 0) { if (d.length > d[0]) done.push({ecu, data: d.slice(1, 1 + d[0])}); }
+    else if (type === 1) open[ecu] = {len: (d[0] & 15) << 8 | d[1], data: d.slice(2), next: 1};
+    else if (type === 2 && open[ecu]) {
+      const m = open[ecu];
+      if ((d[0] & 15) !== m.next) { delete open[ecu]; continue; }
+      m.data.push(...d.slice(1)); m.next = m.next + 1 & 15;
+      if (m.data.length >= m.len) { done.push({ecu, data: m.data.slice(0, m.len)}); delete open[ecu]; }
+    }
+  }
+  return done;
+}
+// Devuelve solo las respuestas que corresponden a lo pedido, sin el eco de modo y PID.
+async function ask(cmd, ms) {
+  const lines = await elm.send(cmd, ms);
+  const req = cmd.match(/../g).map(x => parseInt(x, 16));
+  const out = messages(lines).filter(m => m.data[0] === req[0] + 0x40 && req.slice(1).every((b, i) => m.data[i + 1] === b))
+    .map(m => ({ecu: m.ecu, data: m.data.slice(req.length)}))
+    .sort((a, b) => a.ecu < b.ecu ? -1 : 1); // 7E8, el motor, primero
+  out.lines = lines;
+  return out;
+}
+
+/* ---------- Sensores ---------- */
+const temp = d => d[0] - 40, pct = d => d[0] * 100 / 255, trim = d => d[0] * 100 / 128 - 100, w = d => d[0] * 256 + d[1];
+const PIDS = { // nombre, unidad, bytes, decimales, fórmula
+  '0C': ['Revoluciones', 'rpm', 2, 0, d => w(d) / 4], '0D': ['Velocidad', 'km/h', 1, 0, d => d[0]],
+  '05': ['Refrigerante', '°C', 1, 0, temp], '5C': ['Aceite del motor', '°C', 1, 0, temp],
+  '42': ['Voltaje del módulo', 'V', 2, 1, d => w(d) / 1000], '04': ['Carga del motor', '%', 1, 0, pct],
+  '11': ['Acelerador', '%', 1, 0, pct], '0E': ['Avance de encendido', '°', 1, 1, d => d[0] / 2 - 64],
+  '06': ['Ajuste corto, banco 1', '%', 1, 1, trim], '07': ['Ajuste largo, banco 1', '%', 1, 1, trim],
+  '08': ['Ajuste corto, banco 2', '%', 1, 1, trim], '09': ['Ajuste largo, banco 2', '%', 1, 1, trim],
+  '10': ['Flujo de aire', 'g/s', 2, 1, d => w(d) / 100], '0B': ['Presión de admisión', 'kPa', 1, 0, d => d[0]],
+  '0F': ['Aire de admisión', '°C', 1, 0, temp], '46': ['Temperatura exterior', '°C', 1, 0, temp],
+  '33': ['Presión barométrica', 'kPa', 1, 0, d => d[0]], '2F': ['Combustible', '%', 1, 0, pct],
+  '1F': ['Tiempo encendido', 's', 2, 0, w], '21': ['Recorrido con testigo encendido', 'km', 2, 0, w],
+  '31': ['Recorrido desde el último borrado', 'km', 2, 0, w]};
+// Orden en pantalla explícito: JavaScript adelanta las claves que parecen números, como '10'.
+const ORDER = ['0C', '0D', '05', '5C', '42', '04', '11', '0E', '06', '07', '08', '09', '10', '0B', '0F', '46', '33', '2F', '1F', '21', '31'];
+const FAST = ['0C', '0D', '11', '04'];
+const cells = {};
+function buildSensors(list) {
+  $('sensors').replaceChildren(...list.flatMap(pid => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd'), val = document.createElement('span'), range = document.createElement('small');
+    dt.textContent = PIDS[pid][0]; val.textContent = '–'; dd.append(val, range);
+    cells[pid] = {val, range, min: Infinity, max: -Infinity};
+    return [dt, dd];
+  }));
+}
+function showValue(pid, value) {
+  const [, unit, , dec] = PIDS[pid], c = cells[pid], f = n => n.toFixed(dec);
+  c.min = Math.min(c.min, value); c.max = Math.max(c.max, value);
+  c.val.textContent = `${f(value)} ${unit}`; c.range.textContent = `${f(c.min)} a ${f(c.max)}`;
+  if (pid === '0C') $('rpm').textContent = f(value);
+  if (pid === '0D') $('speed').textContent = f(value);
+}
+async function findSupported() {
+  const byEcu = {};
+  for (let base = 0; base < 0xE0; base += 0x20) {
+    const cmd = '01' + base.toString(16).toUpperCase().padStart(2, '0');
+    const res = await ask(cmd, 30000);
+    let more = false;
+    for (const {ecu, data} of res) for (let i = 0; i < 32 && data.length >= 4; i++)
+      if (data[i >> 3] >> (7 - i % 8) & 1) {
+        const pid = (base + i + 1).toString(16).toUpperCase().padStart(2, '0');
+        (byEcu[ecu] ??= []).push(pid);
+        if (i === 31) more = true;
+      }
+    if (base === 0 && !res.length) throw new Error(/UNABLE|NO DATA|ERROR/.test(res.lines.join())
+      ? 'El adaptador responde, pero el carro no. Revisa que esté en contacto o encendido y vuelve a conectar.'
+      : `El carro dio una respuesta que no entiendo: ${res.lines.join(' ') || 'vacía'}`);
+    if (!more) break;
+  }
+  return byEcu;
+}
+async function poll(list) {
+  const fast = FAST.filter(p => list.includes(p)), slow = list.filter(p => !FAST.includes(p));
+  let turn = 0, misses = 0, quiet = false;
+  const mine = elm;
+  while (polling && elm === mine) {
+    const batch = slow.length ? [...fast, slow[turn++ % slow.length]] : fast;
+    if (!batch.length) return;
+    for (const pid of batch) {
+      if (!polling || elm !== mine) return;
+      try {
+        const [first] = await ask('01' + pid);
+        const [, , bytes, , formula] = PIDS[pid];
+        if (!first || first.data.length < bytes) throw new Error(`01${pid}: sin dato`);
+        const value = formula(first.data);
+        misses = 0;
+        showValue(pid, value);
+        if (session.samples.length < 200000) session.samples.push([t0(), pid, Math.round(value * 100) / 100]);
+      } catch (e) {
+        if (mine.dead) return;
+        if (++misses === 1) log(e.message);
+        if (misses === 12) quiet = true, notice('El carro dejó de responder. Si lo apagaste, es normal. La página sigue intentando.');
+        await sleep(300);
+      }
+      if (misses === 0 && quiet) { quiet = false; notice(''); }
+    }
+    $('count').textContent = `${session.samples.length} lecturas guardadas en esta sesión.`;
+    await sleep(0);
+  }
+}
+
+/* ---------- Códigos y VIN ---------- */
+const dtc = (a, b) => 'PCBU'[a >> 6] + (a >> 4 & 3) + (a & 15).toString(16).toUpperCase() + b.toString(16).toUpperCase().padStart(2, '0');
+async function readCodes() {
+  const result = {at: new Date().toISOString()};
+  for (const [key, mode] of [['confirmed', '03'], ['pending', '07'], ['permanent', '0A']]) {
+    try {
+      const res = await ask(mode, 10000);
+      // Sin respuesta no equivale a "sin códigos": se guarda como null.
+      result[key] = res.length ? res.flatMap(({ecu, data}) => Array.from({length: Math.min(data[0], (data.length - 1) >> 1)}, (_, i) => ({ecu, code: dtc(data[1 + 2 * i], data[2 + 2 * i])}))) : null;
+    } catch (e) { if (elm?.dead) throw e; result[key] = null; }
+  }
+  const mil = await ask('0101').catch(() => []);
+  result.milOn = mil.length ? mil.some(m => m.data[0] & 0x80) : null;
+  session.codes = result;
+  const el = (tag, text, cls) => { const n = document.createElement(tag); n.textContent = text; if (cls) n.className = cls; return n; };
+  const out = [el('p', result.milOn == null ? 'No pude leer el estado del testigo Check Engine.' : result.milOn ? 'El testigo Check Engine está encendido.' : 'El testigo Check Engine está apagado.')];
+  const ul = document.createElement('ul');
+  for (const [key, label] of [['confirmed', 'Confirmados'], ['pending', 'Pendientes'], ['permanent', 'Permanentes']]) {
+    const li = el('li', `${label}: `);
+    const list = result[key];
+    if (!list) li.append('el carro no respondió');
+    else if (!list.length) li.append('ninguno');
+    else list.forEach(c => li.append(el('div', c.code, 'code'), el('div', `Módulo ${c.ecu}`, 'soft')));
+    ul.append(li);
+  }
+  out.push(ul);
+  $('codes').replaceChildren(...out);
+}
+async function readVin() {
+  try {
+    const [m] = await ask('0902', 10000);
+    const vin = m && String.fromCharCode(...m.data.slice(1).filter(b => b > 32 && b < 127));
+    if (/^[A-HJ-NPR-Z0-9]{17}$/.test(vin || '')) { session.vin = vin; $('vin').textContent = vin; $('decode').disabled = session.demo; return; }
+  } catch (e) { if (elm?.dead) throw e; }
+  $('vin').textContent = 'El carro no lo entregó';
+}
+async function decodeVin() {
+  const url = `https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/${session.vin}?format=json`;
+  $('decode').disabled = true; $('decodeNote').textContent = 'Consultando…';
+  try {
+    const r = (await (await withTimeout(fetch(url), 15000, 'NHTSA')).json()).Results[0];
+    session.vpic = Object.fromEntries(Object.entries(r).filter(([, v]) => v));
+    $('car').querySelectorAll('[data-v]').forEach(n => n.remove());
+    for (const [label, value] of [['Marca y modelo', `${r.Make} ${r.Model}`], ['Año', r.ModelYear], ['Versión', [r.Series, r.Trim].filter(Boolean).join(' ')],
+      ['Motor', [r.DisplacementL && `${(+r.DisplacementL).toFixed(1)} L`, r.EngineCylinders && `${r.EngineCylinders} cilindros`, r.EngineModel].filter(Boolean).join(', ')], ['Planta', r.PlantCountry]]) {
+      if (!value?.trim()) continue;
+      const dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = label; dd.textContent = value; dt.dataset.v = dd.dataset.v = ''; $('car').append(dt, dd);
+    }
+    $('decodeNote').textContent = 'Datos de vPIC (NHTSA).';
+  } catch (e) {
+    log(`vPIC: ${e.message}`);
+    const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noreferrer'; a.textContent = 'Abrir la consulta en NHTSA';
+    $('decodeNote').replaceChildren('No pude consultarlo desde la página. ', a);
+  }
+  $('decode').disabled = false;
+}
+
+/* ---------- Flujo ---------- */
+function setUi(on) {
+  for (const id of ['connect', 'any', 'demo']) $(id).hidden = on;
+  $('stop').hidden = !on; $('reread').disabled = !on;
+  const has = !!session?.log.length;
+  for (const id of ['share', 'copy', 'download']) $(id).disabled = !has;
+}
+function onLost() { polling = false; elm = null; status('Conexión perdida'); notice('Se perdió la conexión con el adaptador. Los datos leídos siguen aquí: guárdalos antes de volver a conectar.'); setUi(false); }
+function disconnect() { const e = elm; polling = false; elm = null; e?.fail(new Error('Desconectado')); e?.link.close(); status('Desconectado'); setUi(false); }
+let wake;
+async function start(open, demo) {
+  if (busy) return;
+  busy = true; notice('');
+  const previous = session;
+  newSession(demo);
+  let link;
+  try {
+    status('Buscando el adaptador…');
+    link = await open();
+    if (demo) $('demoTag').hidden = false; else $('demoTag').hidden = true;
+    for (const id of ['rpm', 'speed', 'vin']) $(id).textContent = '–';
+    $('car').querySelectorAll('[data-v]').forEach(n => n.remove()); $('decode').disabled = true;
+    elm = new Elm(link); setUi(true);
+    status('Preparando el adaptador…');
+    session.adapter.version = (await elm.send('ATZ', 8000)).join(' ');
+    // Eco, saltos y espacios fuera; cabeceras visibles; protocolo automático.
+    for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH1', 'ATSP0']) await elm.send(c);
+    status('Buscando el protocolo del carro…');
+    await elm.send('0100', 30000);
+    const proto = (await elm.send('ATDPN')).join('').replace(/^A(?=.)/, '');
+    session.adapter.protocol = proto;
+    if ('0' !== proto && !'6789'.includes(proto)) throw new Error(`El carro usa el protocolo ${proto}, que esta versión no interpreta. Pásame los datos de la sesión.`);
+    headerLen = '79'.includes(proto) ? 8 : 3;
+    session.supported = await findSupported();
+    status('Leyendo VIN y códigos…');
+    await readVin();
+    await readCodes();
+    session.adapter.voltage = (await elm.send('ATRV').catch(() => [])).join('');
+    const all = new Set(Object.values(session.supported).flat());
+    const list = ORDER.filter(p => all.has(p));
+    buildSensors(list);
+    status(demo ? 'Demostración en marcha' : `Conectado a ${session.adapter.name}`);
+    navigator.wakeLock?.request('screen').then(l => wake = l, () => {});
+    polling = true;
+    poll(list);
+  } catch (e) {
+    const lost = link && !elm;
+    if (elm) { elm.fail(e); elm.link.close(); elm = null; }
+    polling = false;
+    if (!link && previous && (e.name === 'NotFoundError' || e.name === 'AbortError')) session = previous;
+    if (!lost) {
+      status('Sin conexión');
+      notice(e.name === 'NotFoundError' || e.name === 'AbortError' ? 'No se eligió ningún adaptador. Si el Veepeak no aparece, cierra otras apps de OBD y prueba «Ver todos los dispositivos».' : e.message || String(e));
+    }
+    setUi(false);
+  } finally { busy = false; }
+}
+
+/* ---------- Exportar ---------- */
+const json = () => JSON.stringify(session);
+const fileName = () => `obd-${session.demo ? 'demo-' : ''}${session.started.slice(0, 19).replace(/[:T]/g, '-')}.json`;
+$('share').onclick = async () => {
+  try {
+    const file = new File([json()], fileName(), {type: 'application/json'});
+    if (!navigator.canShare?.({files: [file]})) throw new Error('no disponible');
+    await navigator.share({files: [file]});
+  } catch (e) { if (e.name !== 'AbortError') notice('Este navegador no deja compartir archivos. Usa «Copiar datos».'); }
+};
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(json()); $('copy').textContent = 'Copiado'; setTimeout(() => $('copy').textContent = 'Copiar datos', 1500); }
+  catch { notice('No pude copiar. Prueba «Descargar».'); }
+};
+$('download').onclick = () => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([json()], {type: 'application/json'}));
+  a.download = fileName(); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+};
+$('connect').onclick = () => start(() => openBluetooth(false), false);
+$('any').onclick = () => start(() => openBluetooth(true), false);
+$('demo').onclick = () => start(async () => openDemo(), true);
+$('stop').onclick = disconnect;
+$('decode').onclick = decodeVin;
+$('reread').onclick = async () => { $('reread').disabled = true; await readCodes().catch(e => notice(e.message)); $('reread').disabled = !elm; };
+if (!navigator.bluetooth) {
+  $('connect').disabled = $('any').disabled = true;
+  notice('Este navegador no tiene acceso a Bluetooth. En el iPhone, abre esta misma dirección en la app Bluefy.');
+}
+}
+</script>
+</body>
+</html>
