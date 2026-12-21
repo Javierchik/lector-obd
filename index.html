@@ -60,6 +60,14 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
   <div id="codes"><p class="soft">Aparecen al conectar.</p></div>
   <button id="reread" disabled>Leer códigos otra vez</button>
 
+  <h2>Fallos de encendido por cilindro</h2>
+  <dl id="misfire"><dt class="soft">Aparecen al conectar.</dt><dd></dd></dl>
+  <p class="soft" id="misfireNote"></p>
+
+  <h2>Cuando se guardó el código</h2>
+  <p class="soft" id="freezeNote">Valores que el carro congeló al detectar la falla.</p>
+  <dl id="freeze"></dl>
+
   <h2>Vehículo</h2>
   <dl id="car"><dt>VIN</dt><dd id="vin">–</dd></dl>
   <div class="row"><button id="decode" disabled>Consultar el VIN en NHTSA</button></div>
@@ -93,7 +101,7 @@ const withTimeout = (promise, ms, what) => {
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
   session = {format: 'obd-session-1', demo, started: new Date().toISOString(), adapter: {}, vin: null,
-    supported: {}, codes: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
+    supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
 function log(text) {
@@ -166,7 +174,8 @@ function openDemo() {
   const live = {'0104': () => h(wave(50, 110, 900)), '0105': () => h(130), '0106': () => h(131), '0107': () => h(126), '010C': () => h(wave(2700, 9000, 1500), 4),
     '010D': () => h(wave(20, 80, 2500)), '010F': () => h(68), '0111': () => h(wave(35, 90, 900)), '012F': () => h(160), '0142': () => h(14100, 4)};
   const fixed = {ATZ: 'ELM327 v1.4b', ATDPN: 'A6', ATRV: '14.1V', '0100': sf('41001E1A8001'), '0120': sf('412000020001'), '0140': sf('414040000000'),
-    '0101': sf('410181076504'), '03': sf('43010171'), '07': sf('4700'), '0A': sf('4A00'),
+    '0101': sf('410181076504'), '03': sf('43010171'), '07': sf('4700'), '0A': sf('4A00'), '020200': sf('4202000171'), '020C00': sf('420C000B40'), '020D00': sf('420D0000'), '020500': sf('4205007E'), '020700': sf('4207009A'),
+    '06A0': sf('46A07E000000'), ...Object.fromEntries([0, 0, 14, 0, 1, 0].map((n, i) => { const m = h(0xA2 + i); return [`06${m}`, `7E8101346${m}0B2400\r7E821${h(n >> 1)}0000FFFF${m}0C\r7E8222400${h(n)}0000FFFF`]; })),
     '0902': '7E8101449020144454D\r7E82130303030303030\r7E82230303030303030'};
   link.write = async str => {
     const c = str.trim();
@@ -330,12 +339,15 @@ async function poll(list) {
       }
       if (misses === 0 && quiet) { quiet = false; notice(''); }
     }
+    if (cylinders.length && Date.now() > nextMisfire) await readMisfire(false).catch(() => {});
     $('count').textContent = `${session.samples.length} lecturas guardadas en esta sesión.`;
     await sleep(0);
   }
 }
 
 /* ---------- Códigos y VIN ---------- */
+const MEANING = {P0300: 'Fallo de encendido en varios cilindros o al azar', P0316: 'Fallo de encendido al arrancar', P0171: 'Mezcla pobre, banco 1', P0174: 'Mezcla pobre, banco 2', P0172: 'Mezcla rica, banco 1', P0175: 'Mezcla rica, banco 2'};
+for (let i = 1; i <= 6; i++) MEANING[`P030${i}`] = `Fallo de encendido en el cilindro ${i}`;
 const dtc = (a, b) => 'PCBU'[a >> 6] + (a >> 4 & 3) + (a & 15).toString(16).toUpperCase() + b.toString(16).toUpperCase().padStart(2, '0');
 async function readCodes() {
   const result = {at: new Date().toISOString()};
@@ -357,11 +369,69 @@ async function readCodes() {
     const list = result[key];
     if (!list) li.append('el carro no respondió');
     else if (!list.length) li.append('ninguno');
-    else list.forEach(c => li.append(el('div', c.code, 'code'), el('div', `Módulo ${c.ecu}`, 'soft')));
+    else list.forEach(c => li.append(el('div', c.code, 'code'), el('div', `${MEANING[c.code] ? MEANING[c.code] + ' · ' : ''}Módulo ${c.ecu}`, 'soft')));
     ul.append(li);
   }
   out.push(ul);
   $('codes').replaceChildren(...out);
+}
+// Modo 06: los monitores A2 en adelante son los cilindros 1 en adelante.
+// Cada prueba ocupa 9 bytes: monitor, prueba, unidad, valor, mínimo y máximo. 0x24 = conteo.
+let cylinders = [], firstCount = {}, nextMisfire = 0;
+async function readMisfire(rescan) {
+  if (rescan) {
+    const map = (await ask('06A0', 10000).catch(e => { if (!elm || elm.dead) throw e; return []; }))[0]?.data;
+    cylinders = Array.from({length: 12}, (_, i) => i + 1)
+      .filter(n => map?.length >= 4 ? map[n >> 3] >> (7 - n % 8) & 1 : n <= 6);
+    firstCount = {};
+  }
+  const rows = [];
+  for (const n of cylinders) {
+    const mid = 0xA1 + n, cmd = '06' + mid.toString(16).toUpperCase();
+    try {
+      const [m] = await ask(cmd);
+      if (!m) continue;
+      const d = [mid, ...m.data], tests = {};
+      session.misfireRaw[cmd] = d;
+      for (let i = 0; i + 9 <= d.length; i += 9) if (d[i + 2] === 0x24) tests[d[i + 1]] = d[i + 3] * 256 + d[i + 4];
+      if (tests[0x0B] == null && tests[0x0C] == null) continue;
+      firstCount[n] ??= tests[0x0C];
+      rows.push([n, tests[0x0C] ?? null, tests[0x0B] ?? null]);
+      session.misfire.push([t0(), ...rows.at(-1)]);
+    } catch (e) { if (!elm || elm.dead) throw e; }
+  }
+  if (rescan) cylinders = rows.map(x => x[0]);
+  nextMisfire = Date.now() + 10000;
+  if (!rows.length) {
+    if (rescan) { $('misfire').replaceChildren(); $('misfireNote').textContent = 'El carro no entregó contadores por cilindro. No significa que no haya fallos.'; }
+    return;
+  }
+  $('misfire').replaceChildren(...rows.flatMap(([n, now, avg]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd'), small = document.createElement('small');
+    const up = now - firstCount[n];
+    dt.textContent = `Cilindro ${n}`; dd.textContent = now ?? '–'; if (now) dd.style.color = 'var(--red)';
+    small.textContent = [avg != null && `promedio de 10 ciclos: ${avg}`, up > 0 && `+${up} desde que conectaste`].filter(Boolean).join(' · ');
+    dd.append(small); return [dt, dd];
+  }));
+  $('misfireNote').textContent = 'Fallos en el ciclo de manejo actual o el último. Se actualizan cada 10 segundos.';
+}
+async function readFreeze() {
+  const done = text => { $('freezeNote').textContent = text; };
+  $('freeze').replaceChildren(); session.freeze = null;
+  try {
+    const [m] = await ask('020200', 10000);
+    if (!m || m.data.length < 2) return done('El carro no respondió a esta consulta.');
+    if (!m.data[0] && !m.data[1]) { session.freeze = {code: null}; return done('El carro no tiene valores congelados.'); }
+    session.freeze = {code: dtc(m.data[0], m.data[1]), ecu: m.ecu, values: {}};
+    done(`Valores congelados al guardarse ${session.freeze.code}.`);
+    for (const pid of ORDER.filter(p => session.supported[m.ecu]?.includes(p))) {
+      const x = (await ask(`02${pid}00`)).find(y => y.ecu === m.ecu), [name, unit, bytes, dec, formula] = PIDS[pid];
+      if (!x || x.data.length < bytes) continue;
+      const v = formula(x.data), dt = document.createElement('dt'), dd = document.createElement('dd');
+      session.freeze.values[pid] = Math.round(v * 100) / 100;
+      dt.textContent = name; dd.textContent = `${v.toFixed(dec)} ${unit}`; $('freeze').append(dt, dd);
+    }
+  } catch (e) { if (!elm || elm.dead) throw e; done('No se pudo leer completo.'); }
 }
 async function readVin() {
   try {
@@ -430,6 +500,9 @@ async function start(open, demo) {
     status('Leyendo VIN y códigos…');
     await readVin();
     await readCodes();
+    status('Leyendo fallos por cilindro…');
+    await readFreeze();
+    await readMisfire(true);
     session.adapter.voltage = (await elm.send('ATRV').catch(() => [])).join('');
     const all = new Set(Object.values(session.supported).flat());
     const list = ORDER.filter(p => all.has(p));
@@ -474,7 +547,7 @@ $('any').onclick = () => start(() => openBluetooth(true), false);
 $('demo').onclick = () => start(async () => openDemo(), true);
 $('stop').onclick = disconnect;
 $('decode').onclick = decodeVin;
-$('reread').onclick = async () => { $('reread').disabled = true; await readCodes().catch(e => notice(e.message)); $('reread').disabled = !elm; };
+$('reread').onclick = async () => { $('reread').disabled = true; await readCodes().then(readFreeze).then(() => readMisfire(true)).catch(e => notice(e.message)); $('reread').disabled = !elm; };
 if (!navigator.bluetooth) {
   $('connect').disabled = $('any').disabled = true;
   notice('Este navegador no tiene acceso a Bluetooth. En el iPhone, abre esta misma dirección en la app Bluefy.');
