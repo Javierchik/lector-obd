@@ -76,6 +76,13 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
   <h2>Sensores en vivo</h2>
   <dl id="sensors"><dt class="soft">Aparecen al conectar.</dt><dd></dd></dl>
 
+  <h2>Lectura completa</h2>
+  <p id="scanNote" class="soft">Al conectar, la página lee todo lo que cada módulo declara por OBD estándar. Los sensores siguen en vivo mientras tanto.</p>
+  <p id="ready"></p>
+  <dl id="modules"></dl>
+  <details id="testsBox" hidden><summary>Pruebas internas del carro</summary><dl id="tests"></dl></details>
+  <button id="rescan" disabled>Leer todo otra vez</button>
+
   <h2>Guardar la sesión</h2>
   <p id="count" class="soft">Todavía no hay datos.</p>
   <div class="row">
@@ -100,8 +107,8 @@ const withTimeout = (promise, ms, what) => {
 /* ---------- Sesión y registro ---------- */
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
-  session = {format: 'obd-session-1', demo, started: new Date().toISOString(), adapter: {}, vin: null,
-    supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
+  session = {format: 'obd-session-1', page: 3, demo, started: new Date().toISOString(), adapter: {}, vin: null,
+    supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
 function log(text) {
@@ -275,9 +282,26 @@ const PIDS = { // nombre, unidad, bytes, decimales, fórmula
   '0F': ['Aire de admisión', '°C', 1, 0, temp], '46': ['Temperatura exterior', '°C', 1, 0, temp],
   '33': ['Presión barométrica', 'kPa', 1, 0, d => d[0]], '2F': ['Combustible', '%', 1, 0, pct],
   '1F': ['Tiempo encendido', 's', 2, 0, w], '21': ['Recorrido con testigo encendido', 'km', 2, 0, w],
-  '31': ['Recorrido desde el último borrado', 'km', 2, 0, w]};
+  '31': ['Recorrido desde el último borrado', 'km', 2, 0, w],
+  '30': ['Arranques desde el último borrado', '', 1, 0, d => d[0]], '4E': ['Tiempo desde el último borrado', 'min', 2, 0, w], '4D': ['Tiempo con testigo encendido', 'min', 2, 0, w],
+  '44': ['Lambda pedida', '', 2, 3, d => w(d) / 32768], '43': ['Carga absoluta', '%', 2, 0, d => w(d) * 100 / 255],
+  '23': ['Presión del riel', 'kPa', 2, 0, d => w(d) * 10], '59': ['Presión absoluta del riel', 'kPa', 2, 0, d => w(d) * 10],
+  '45': ['Acelerador relativo', '%', 1, 0, pct], '47': ['Acelerador B', '%', 1, 0, pct], '49': ['Pedal D', '%', 1, 0, pct], '4A': ['Pedal E', '%', 1, 0, pct],
+  '4C': ['Acelerador pedido', '%', 1, 0, pct], '2C': ['EGR pedida', '%', 1, 0, pct], '2E': ['Purga EVAP pedida', '%', 1, 0, pct],
+  '5E': ['Consumo', 'L/h', 2, 1, d => w(d) / 20], '61': ['Torque pedido', '%', 1, 0, d => d[0] - 125], '62': ['Torque real', '%', 1, 0, d => d[0] - 125], '63': ['Torque de referencia', 'Nm', 2, 0, w],
+  '32': ['Presión EVAP', 'Pa', 2, 0, d => (w(d) > 32767 ? w(d) - 65536 : w(d)) / 4],
+  '55': ['Ajuste corto por sonda trasera, banco 1', '%', 1, 1, trim], '56': ['Ajuste largo por sonda trasera, banco 1', '%', 1, 1, trim],
+  '57': ['Ajuste corto por sonda trasera, banco 2', '%', 1, 1, trim], '58': ['Ajuste largo por sonda trasera, banco 2', '%', 1, 1, trim]};
+[1, 2].forEach(bank => [1, 2, 3, 4].forEach(n => {
+  const i = (bank - 1) * 4 + n - 1, name = `Sonda O2 banco ${bank}, sensor ${n}`, key = base => (base + i).toString(16).toUpperCase();
+  PIDS[key(0x14)] = [name, 'V', 2, 2, d => d[0] / 200];
+  PIDS[key(0x24)] = PIDS[key(0x34)] = [`${name} (lambda)`, '', 4, 3, d => w(d) / 32768];
+}));
+[['3C', 1, 1], ['3D', 2, 1], ['3E', 1, 2], ['3F', 2, 2]].forEach(([k, b, n]) => PIDS[k] = [`Catalizador banco ${b}, sensor ${n}`, '°C', 2, 0, d => w(d) / 10 - 40]);
 // Orden en pantalla explícito: JavaScript adelanta las claves que parecen números, como '10'.
 const ORDER = ['0C', '0D', '05', '5C', '42', '04', '11', '0E', '06', '07', '08', '09', '10', '0B', '0F', '46', '33', '2F', '1F', '21', '31'];
+for (const p of Object.keys(PIDS).sort()) if (!ORDER.includes(p)) ORDER.push(p);
+const MID = ['06', '07', '08', '09', '0E', '05', '42', '10', '0B'];
 const FAST = ['0C', '0D', '11', '04'];
 const cells = {};
 function buildSensors(list) {
@@ -295,31 +319,117 @@ function showValue(pid, value) {
   if (pid === '0C') $('rpm').textContent = f(value);
   if (pid === '0D') $('speed').textContent = f(value);
 }
-async function findSupported() {
+const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+// Cada mapa de 32 bits dice qué existe; su último bit indica si hay otro mapa después.
+async function walk(mode, ms = 10000) {
   const byEcu = {};
-  for (let base = 0; base < 0xE0; base += 0x20) {
-    const cmd = '01' + base.toString(16).toUpperCase().padStart(2, '0');
-    const res = await ask(cmd, 30000);
+  for (let base = 0; base < 0x100; base += 0x20) {
+    const res = await ask(mode + hex2(base), ms);
     let more = false;
     for (const {ecu, data} of res) for (let i = 0; i < 32 && data.length >= 4; i++)
       if (data[i >> 3] >> (7 - i % 8) & 1) {
-        const pid = (base + i + 1).toString(16).toUpperCase().padStart(2, '0');
-        (byEcu[ecu] ??= []).push(pid);
-        if (i === 31) more = true;
+        if (i === 31) more = true; else (byEcu[ecu] ??= []).push(hex2(base + i + 1));
       }
-    if (base === 0 && !res.length) throw new Error(/UNABLE|NO DATA|ERROR/.test(res.lines.join())
-      ? 'El adaptador responde, pero el carro no. Revisa que esté en contacto o encendido y vuelve a conectar.'
-      : `El carro dio una respuesta que no entiendo: ${res.lines.join(' ') || 'vacía'}`);
+    if (base === 0 && !res.length) byEcu.lines = res.lines;
     if (!more) break;
   }
   return byEcu;
 }
+async function findSupported() {
+  const {lines, ...byEcu} = await walk('01', 30000);
+  if (lines) throw new Error(/UNABLE|NO DATA|ERROR/.test(lines.join())
+    ? 'El adaptador responde, pero el carro no. Revisa que esté en contacto o encendido y vuelve a conectar.'
+    : `El carro dio una respuesta que no entiendo: ${lines.join(' ') || 'vacía'}`);
+  return byEcu;
+}
+
+/* ---------- Lectura completa: solo modos de consulta 01, 06 y 09 ---------- */
+const pair = (list, name, value, note) => {
+  const dt = document.createElement('dt'), dd = document.createElement('dd'), small = document.createElement('small');
+  dt.textContent = name; dd.textContent = value; small.textContent = note || ''; dd.append(small); list.append(dt, dd);
+};
+function monitorName(m) {
+  const bankSensor = i => `banco ${(i >> 2) + 1}, sensor ${(i & 3) + 1}`;
+  if (m >= 0x01 && m <= 0x10) return `Sonda O2 ${bankSensor(m - 1)}`;
+  if (m >= 0x41 && m <= 0x50) return `Calentador de sonda ${bankSensor(m - 0x41)}`;
+  if (m >= 0x21 && m <= 0x24) return `Catalizador banco ${m - 0x20}`;
+  if (m >= 0x31 && m <= 0x34) return `EGR banco ${m - 0x30}`;
+  if (m >= 0x35 && m <= 0x38) return `Distribución variable banco ${m - 0x34}`;
+  if (m >= 0x39 && m <= 0x3D) return 'Sistema EVAP';
+  if (m >= 0x81 && m <= 0x84) return `Sistema de combustible banco ${m - 0x80}`;
+  if (m === 0xA1) return 'Misfire general';
+  if (m >= 0xA2 && m <= 0xAD) return `Misfire cilindro ${m - 0xA1}`;
+  return `Monitor ${hex2(m)}`;
+}
+function showReady(d) {
+  if (!d || d.length < 4) return;
+  const names = ['catalizador', 'catalizador calentado', 'EVAP', 'aire secundario', 'filtro o A/C', 'sondas O2', 'calentadores de sondas', 'EGR o distribución variable'];
+  const open = ['misfire', 'combustible', 'componentes'].filter((_, i) => d[1] >> i & 1 && d[1] >> (i + 4) & 1);
+  if (!(d[1] & 8)) open.push(...names.filter((_, i) => d[2] >> i & 1 && d[3] >> i & 1));
+  $('ready').textContent = open.length ? `Autodiagnósticos sin completar desde el último borrado: ${open.join(', ')}.` : 'El carro ya completó todos sus autodiagnósticos.';
+}
+let scanning = false;
+async function scan() {
+  if (scanning) return;
+  scanning = true; $('rescan').disabled = true;
+  const mine = elm, out = {at: new Date().toISOString(), complete: false, mode01: {}, mode06: {}, mode09: {}};
+  session.scan = out;
+  try {
+    for (const [mode, key] of [['01', 'mode01'], ['09', 'mode09'], ['06', 'mode06']]) {
+      let map = session.supported;
+      if (mode !== '01') { map = {...await walk(mode).catch(e => { if (mine.dead) throw e; return {}; })}; delete map.lines; }
+      const ids = [...new Set(Object.values(map).flat())].sort();
+      let done = 0;
+      for (const id of ids) {
+        if (elm !== mine) return;
+        $('scanNote').textContent = `Leyendo ${{'01': 'sensores', '06': 'pruebas internas', '09': 'información de módulos'}[mode]}: ${++done} de ${ids.length}…`;
+        const res = await ask(mode + id, 10000).catch(e => { if (mine.dead) throw e; return null; });
+        // null: falló la lectura; {}: el carro no contestó.
+        out[key][id] = res && Object.fromEntries(res.map(m => [m.ecu, m.data.map(hex2).join('')]));
+      }
+    }
+    out.complete = true;
+  } catch (e) { log(`lectura completa: ${e.message}`); }
+  finally { scanning = false; if (elm === mine) { $('rescan').disabled = false; renderScan(); keep(); } }
+}
+function renderScan() {
+  const out = session.scan;
+  if (!out) return;
+  const bytes = h => (h.match(/../g) || []).map(x => parseInt(x, 16)), size = o => Object.values(o).filter(x => x && Object.keys(x).length).length;
+  $('scanNote').textContent = `${out.complete ? 'Lectura completa' : 'Lectura incompleta'}: ${size(out.mode01)} datos del motor y la transmisión, ${size(out.mode06)} pruebas internas y ${size(out.mode09)} datos de módulos. Todo va en el archivo de la sesión.`;
+  showReady(bytes(out.mode01['01']?.['7E8'] || Object.values(out.mode01['01'] || {})[0] || ''));
+  $('modules').replaceChildren(); $('tests').replaceChildren();
+  for (const [id, label] of [['0A', 'Módulo'], ['04', 'Calibración']]) for (const [ecu, h] of Object.entries(out.mode09[id] || {}))
+    pair($('modules'), `${label} ${ecu}`, String.fromCharCode(...bytes(h).slice(1).map(b => b > 31 && b < 127 ? b : 32)).replace(/\s+/g, ' ').trim() || '–');
+  for (const [id, byEcu] of Object.entries(out.mode06).sort()) for (const [ecu, h] of Object.entries(byEcu || {})) {
+    const m = parseInt(id, 16), d = [m, ...bytes(h)];
+    let bad = 0, blank = 0, n = 0;
+    for (let i = 0; i + 9 <= d.length; i += 9) {
+      const num = k => { const v = d[i + k] * 256 + d[i + k + 1]; return d[i + 2] >= 0x80 && v > 32767 ? v - 65536 : v; };
+      n++;
+      if (!num(3) && !num(5) && !num(7)) blank++; else if (num(3) < num(5) || num(3) > num(7)) bad++;
+    }
+    if (n) pair($('tests'), monitorName(m), bad ? `${bad} fuera de límites` : blank === n ? 'Sin resultado' : 'Dentro de límites', `${n} ${n === 1 ? 'prueba' : 'pruebas'} · módulo ${ecu}`);
+  }
+  $('testsBox').hidden = !$('tests').children.length;
+}
+
+/* ---------- Copia en este navegador, por si la página se recarga ---------- */
+let nextSave = 0;
+function keep() {
+  nextSave = Date.now() + 10000;
+  if (!session || session.demo || !(session.samples.length || session.scan)) return;
+  try { localStorage.setItem('obd-last', JSON.stringify({...session, samples: session.samples.slice(-60000)})); }
+  catch (e) { nextSave = Date.now() + 60000; log(`copia local: ${e.name}`); }
+}
+addEventListener('pagehide', keep);
 async function poll(list) {
-  const fast = FAST.filter(p => list.includes(p)), slow = list.filter(p => !FAST.includes(p));
+  const fast = FAST.filter(p => list.includes(p)), mid = list.filter(p => MID.includes(p)), slow = list.filter(p => !FAST.includes(p) && !MID.includes(p));
   let turn = 0, misses = 0, quiet = false;
   const mine = elm;
   while (polling && elm === mine) {
-    const batch = slow.length ? [...fast, slow[turn++ % slow.length]] : fast;
+    const batch = [...fast, ...[mid, slow].filter(x => x.length).map(x => x[turn % x.length])];
+    turn++;
     if (!batch.length) return;
     for (const pid of batch) {
       if (!polling || elm !== mine) return;
@@ -341,6 +451,7 @@ async function poll(list) {
     }
     if (cylinders.length && Date.now() > nextMisfire) await readMisfire(false).catch(() => {});
     $('count').textContent = `${session.samples.length} lecturas guardadas en esta sesión.`;
+    if (Date.now() > nextSave) keep();
     await sleep(0);
   }
 }
@@ -466,13 +577,20 @@ async function decodeVin() {
 /* ---------- Flujo ---------- */
 function setUi(on) {
   for (const id of ['connect', 'any', 'demo']) $(id).hidden = on;
-  $('stop').hidden = !on; $('reread').disabled = !on;
+  $('stop').hidden = !on; $('reread').disabled = !on; $('rescan').disabled = !on || scanning;
   const has = !!session?.log.length;
   for (const id of ['share', 'copy', 'download']) $(id).disabled = !has;
 }
-function onLost() { polling = false; elm = null; status('Conexión perdida'); notice('Se perdió la conexión con el adaptador. Los datos leídos siguen aquí: guárdalos antes de volver a conectar.'); setUi(false); }
-function disconnect() { const e = elm; polling = false; elm = null; e?.fail(new Error('Desconectado')); e?.link.close(); status('Desconectado'); setUi(false); }
+function onLost() { keep(); polling = false; elm = null; status('Conexión perdida'); notice('Se perdió la conexión con el adaptador. Los datos leídos siguen aquí: guárdalos antes de volver a conectar.'); setUi(false); }
+function disconnect() { keep(); const e = elm; polling = false; elm = null; e?.fail(new Error('Desconectado')); e?.link.close(); status('Desconectado'); setUi(false); }
 let wake;
+const keepAwake = () => navigator.wakeLock?.request('screen').then(l => wake = l, e => log(`pantalla: ${e.name}`));
+// iOS congela la página en segundo plano: queda anotado para explicar los huecos en los datos.
+document.addEventListener('visibilitychange', () => {
+  if (!elm) return;
+  log(`# página ${document.hidden ? 'en segundo plano' : 'visible'}`);
+  if (document.hidden) keep(); else keepAwake();
+});
 async function start(open, demo) {
   if (busy) return;
   busy = true; notice('');
@@ -508,9 +626,10 @@ async function start(open, demo) {
     const list = ORDER.filter(p => all.has(p));
     buildSensors(list);
     status(demo ? 'Demostración en marcha' : `Conectado a ${session.adapter.name}`);
-    navigator.wakeLock?.request('screen').then(l => wake = l, () => {});
+    keepAwake();
     polling = true;
     poll(list);
+    scan();
   } catch (e) {
     const lost = link && !elm;
     if (elm) { elm.fail(e); elm.link.close(); elm = null; }
@@ -547,7 +666,15 @@ $('any').onclick = () => start(() => openBluetooth(true), false);
 $('demo').onclick = () => start(async () => openDemo(), true);
 $('stop').onclick = disconnect;
 $('decode').onclick = decodeVin;
+$('rescan').onclick = scan;
 $('reread').onclick = async () => { $('reread').disabled = true; await readCodes().then(readFreeze).then(() => readMisfire(true)).catch(e => notice(e.message)); $('reread').disabled = !elm; };
+try {
+  const old = JSON.parse(localStorage.getItem('obd-last'));
+  if (old?.format === 'obd-session-1') {
+    session = old; setUi(false); renderScan();
+    $('count').textContent = `Sesión anterior del ${new Date(old.started).toLocaleString('es')}, con ${old.samples.length} lecturas. Compártela antes de conectar de nuevo: la siguiente la reemplaza.`;
+  }
+} catch {}
 if (!navigator.bluetooth) {
   $('connect').disabled = $('any').disabled = true;
   notice('Este navegador no tiene acceso a Bluetooth. En el iPhone, abre esta misma dirección en la app Bluefy.');
