@@ -36,6 +36,8 @@ dd small{display:block;font-weight:400;color:var(--soft);font-size:13px}
 ul{list-style:none;padding:0;margin:0}li{padding:9px 0;border-bottom:1px solid var(--line)}
 pre{background:var(--panel);padding:12px;border-radius:10px;font-size:13px;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 summary{min-height:44px;padding:10px 0;font-weight:600}
+input{width:100%;font:inherit;min-height:46px;padding:8px 12px;border-radius:10px;border:1px solid var(--soft);background:var(--bg);color:var(--ink)}
+progress{width:100%;height:14px;accent-color:var(--btn)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -84,7 +86,8 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
   <button id="rescan" disabled>Leer todo otra vez</button>
 
   <h2>Otros módulos del carro</h2>
-  <p id="modNote" class="soft">Busca ABS, airbag, carrocería, tablero y otros, y lee sus códigos, versiones y datos. Tarda unos minutos y pausa los sensores en vivo. Hazlo estacionado, en P y con la pantalla encendida.</p>
+  <p id="modNote" class="soft">Busca ABS, airbag, carrocería, tablero y otros, y lee sus códigos, versiones y datos. Lee primero los códigos de todos y después los datos. Pausa los sensores en vivo y tarda unos dos o tres minutos. Hazlo estacionado, en P y con la pantalla encendida.</p>
+  <progress id="modBar" max="1" value="0" hidden></progress>
   <button id="findMods" disabled>Buscar módulos</button>
   <button id="stopDeep" hidden>Detener la búsqueda profunda</button>
   <ul id="mods"></ul>
@@ -97,6 +100,15 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
     <button id="download" disabled>Descargar</button>
   </div>
   <p class="soft">El archivo incluye el VIN y el registro completo. Compártelo solo con quien quieras.</p>
+
+  <h2>Enviar en vivo</h2>
+  <p id="liveNote" class="soft">Apagado. Con una llave de GitHub, la página guarda la sesión en tu repositorio privado mientras lee.</p>
+  <div id="liveOff">
+    <label for="token">Llave de GitHub (se guarda solo en este iPhone)</label>
+    <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="row"><button id="liveOn">Activar envío</button></div>
+  </div>
+  <button id="liveStop" hidden>Apagar y borrar la llave</button>
 
   <details><summary>Registro técnico</summary><pre id="log"></pre></details>
 </main>
@@ -113,7 +125,7 @@ const withTimeout = (promise, ms, what) => {
 /* ---------- Sesión y registro ---------- */
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
-  session = {format: 'obd-session-1', page: 5, demo, started: new Date().toISOString(), adapter: {}, vin: null,
+  session = {format: 'obd-session-1', page: 7, demo, started: new Date().toISOString(), adapter: {}, vin: null,
     supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, modules: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
@@ -421,14 +433,18 @@ function renderScan() {
 }
 
 /* ---------- Otros módulos: UDS y KWP, solo servicios de lectura ----------
-   3E presencia, 19 y 18 leer códigos, 22 y 21 leer datos. Nunca 10 (sesión), 11 (reinicio),
+   3E presencia, 19 y 18 leer códigos, 22 y 21 leer datos, 1A leer identificación. Nunca 10 (sesión), 11 (reinicio),
    14 (borrar), 27 (seguridad), 2E (escribir), 2F (accionar) ni 31 (rutinas). */
-const READ_ONLY = ['3E', '19', '18', '22', '21'];
+const READ_ONLY = ['3E', '19', '18', '22', '21', '1A'];
 const MODULES = {'7E0': 'Motor', '7E1': 'Transmisión', '7D1': 'ABS y estabilidad', '7D2': 'Airbag', '7D4': 'Dirección eléctrica', '7D0': 'Radar frontal', '7C4': 'Cámara frontal',
+  '780': 'Radio y pantalla', '796': 'Cámara', '7A1': 'Puerta del conductor', '7A2': 'Puerta del pasajero', '7B7': 'Punto ciego',
   '7A0': 'Carrocería', '7A5': 'Llave inteligente', '7C6': 'Tablero', '7B3': 'Climatización', '770': 'Caja de fusibles inteligente'};
 const range = (from, to) => Array.from({length: to - from + 1}, (_, i) => (from + i).toString(16).toUpperCase().padStart(4, '0'));
 const IDENT = ['F100', 'F187', 'F18B', 'F18C', 'F190', 'F191', 'F193', 'F195', 'F197', 'F1A0'];
-const DATA = [...range(0x0100, 0x010A), ...range(0xB001, 0xB006), ...range(0xBC01, 0xBC0A), ...range(0xC001, 0xC00F), ...range(0xE001, 0xE00A)];
+// Por grupos: si un módulo rechaza los dos primeros de un grupo, se salta el resto.
+const DATA = [range(0x0100, 0x010A), range(0xB001, 0xB006), range(0xBC01, 0xBC0A), range(0xC001, 0xC002), range(0xC00B, 0xC00B), range(0xE001, 0xE00A)];
+// Los que ya contestaron en este carro, con los de seguridad primero.
+const FIRST = ['7D1', '7D2', '7D4', '7C6', '7E0', '7E1', '7A0', '7A5', '770', '7B7', '7C3', '783', '780', '796', '7A1', '7A2', '7B3', '750'];
 // Barrido amplio por módulo. El airbag queda fuera: no compensa insistirle con miles de consultas.
 const DEEP = [['22', [[0x0100, 0x01FF], [0xB000, 0xB0FF], [0xBC00, 0xBCFF], [0xC000, 0xC0FF], [0xE000, 0xE0FF], [0xF100, 0xF1FF]].flatMap(([a, b]) => range(a, b))],
   ['21', Array.from({length: 255}, (_, k) => hex2(k + 1))]];
@@ -438,15 +454,24 @@ let paused = false, pollIdle = true, quietLog = false, stopDeep = false;
 async function query(addr, cmd) {
   if (!READ_ONLY.includes(cmd.slice(0, 2))) throw new Error(`Servicio no permitido: ${cmd}`);
   const sid = parseInt(cmd.slice(0, 2), 16), from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
-  for (let tries = 0; tries < 2; tries++) {
+  const echo = ['22', '21', '1A'].includes(cmd.slice(0, 2)) ? cmd.slice(2).match(/../g).map(x => parseInt(x, 16)) : [];
+  const once = async () => {
     const got = messages(await elm.send(cmd, 8000)).filter(m => m.ecu === from).map(m => m.data);
-    const ok = got.find(d => d[0] === sid + 0x40);
+    // Se comprueba el identificador para no atribuir una respuesta tardía a otra consulta.
+    const ok = got.find(d => d[0] === sid + 0x40 && echo.every((x, i) => d[i + 1] === x));
     if (ok) return {data: ok};
-    const no = got.find(d => d[0] === 0x7F && d[1] === sid);
-    if (!no) return null;
-    if (no[2] !== 0x78) return {nrc: no[2]}; // 78 = "espera": se intenta una vez más
+    const no = got.filter(d => d[0] === 0x7F && d[1] === sid).map(d => d[2]);
+    if (!no.length) return null;
+    return {nrc: no.find(c => c !== 0x78) ?? 0x78};
+  };
+  let x = await once();
+  if (x?.nrc === 0x78) {
+    // 78 = "espera": el adaptador cortó antes de la respuesta final. Se repite con la espera máxima fija.
+    for (const c of ['ATAT0', 'ATSTFF']) await elm.send(c);
+    x = await once() || x;
+    for (const c of ['ATAT1', 'ATST64']) await elm.send(c);
   }
-  return {nrc: 0x78};
+  return x;
 }
 // Pausa los sensores, corre la tarea con el adaptador para ella sola y lo devuelve a su estado normal.
 async function exclusive(task) {
@@ -457,8 +482,9 @@ async function exclusive(task) {
   const speed = (await ask('010D').catch(() => []))[0]?.data[0];
   if (elm !== mine) return;
   if (speed !== 0) { note('No empecé la búsqueda: necesito confirmar que el carro está detenido.'); return; }
-  paused = true;
-  for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = true;
+  paused = true; $('modBar').hidden = task.length < 3;
+  for (const id of ['findMods', 'reread', 'rescan', 'share', 'copy', 'download']) $(id).disabled = true;
+  $('status').textContent = 'Leyendo módulos: todavía no copies los datos';
   showModules();
   let timeouts = 0;
   const safe = async (addr, cmd) => {
@@ -468,7 +494,7 @@ async function exclusive(task) {
   };
   try {
     while (!pollIdle) { if (mine.dead) throw new Error('Desconectado'); await sleep(50); }
-    await task(safe, note);
+    await task(safe, note, $('modBar'));
   } catch (e) { log(`módulos: ${e.message}`); }
   quietLog = false;
   if (elm === mine && !mine.dead) {
@@ -479,7 +505,10 @@ async function exclusive(task) {
       await elm.send('0100', 30000);
     } catch (e) { log(`reinicio: ${e.message}`); if (elm === mine) notice('El adaptador no volvió a los sensores. Desconecta y conecta otra vez.'); }
   }
-  paused = false; showModules(); keep();
+  paused = false; $('modBar').hidden = true; showModules(); keep();
+  for (const id of ['share', 'copy', 'download']) $(id).disabled = false;
+  nextSend = 0;
+  if (elm === mine) $('status').textContent = 'Lectura de módulos terminada. Ya puedes copiar los datos.';
   if (elm === mine) for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = false;
 }
 // El control de flujo debe ir al módulo elegido; sin esto se cortan las respuestas largas.
@@ -510,57 +539,79 @@ const deepRead = addr => exclusive(async (safe, note) => {
     m.deep = 'completa';
   } finally { $('stopDeep').hidden = true; }
 });
-const findModules = () => exclusive(async (safe, note) => {
-    const out = session.modules = {at: new Date().toISOString(), complete: false, found: {}};
+const findModules = () => exclusive(async (safe, note, bar) => {
+  const out = session.modules = {at: new Date().toISOString(), complete: false, found: {}};
+  const all = Array.from({length: 256}, (_, i) => 0x700 + i).filter(a => !(a & 8) && a < 0x7F0).map(a => a.toString(16).toUpperCase());
+  const rest = all.filter(a => !FIRST.includes(a));
+  bar.value = 0;
+  const discover = async (addrs, from, to) => {
     for (const c of ['ATST19', 'ATCF700', 'ATCM700']) await elm.send(c);
-    const addrs = Array.from({length: 256}, (_, i) => 0x700 + i).filter(a => !(a & 8) && a < 0x7F0).map(a => a.toString(16).toUpperCase());
+    const hits = [];
     for (const [i, addr] of addrs.entries()) {
-      note(`Buscando módulos: ${i + 1} de ${addrs.length}. Encontrados: ${Object.keys(out.found).length}.`);
+      note(`Buscando módulos. Encontrados: ${Object.keys(out.found).length}.`);
+      bar.value = from + (to - from) * i / addrs.length;
       await elm.send(`ATSH${addr}`);
-      const hit = await safe(addr, '3E00');
-      if (hit) out.found[addr] = {name: MODULES[addr] || null, codes: null, ident: {}, data: {}};
+      if (await safe(addr, '3E00')) { out.found[addr] = {name: MODULES[addr] || null, codes: null, ident: {}, data: {}}; hits.push(addr); }
     }
-    const list = Object.keys(out.found);
+    return hits;
+  };
+  const label = addr => out.found[addr].name || addr;
+  const each = async (list, what, from, to, task) => {
     for (const [i, addr] of list.entries()) {
-      const m = out.found[addr];
-      const say = what => note(`Módulo ${i + 1} de ${list.length} (${m.name || addr}): ${what}…`);
-      await aim(addr);
-      say('códigos');
-      let x = await safe(addr, '1902FF');
-      if (x?.data) {
-        m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
-        for (let k = 3; k + 4 <= x.data.length; k += 4) {
-          const [a, b, type, st] = x.data.slice(k, k + 4);
-          if ((a || b) && st & 0x0D) m.codes.push({code: `${dtc(a, b)}-${hex2(type)}`, status: st});
-        }
-      } else {
-        m.codesNrc = x?.nrc ?? null;
-        x = await safe(addr, '1800FF00');
-        if (x?.data) {
-          m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
-          for (let k = 2; k + 3 <= x.data.length; k += 3) if (x.data[k] || x.data[k + 1]) m.codes.push({code: dtc(x.data[k], x.data[k + 1]), status: x.data[k + 2], kwp: true});
-        }
-      }
-      showModules();
-      say('versiones y datos');
-      for (const [service, ids, into] of [['22', IDENT, m.ident], ['22', DATA, m.data], ['21', Array.from({length: 16}, (_, k) => hex2(k + 1)), m.data]]) {
-        let silent = 0;
-        for (const id of ids) {
-          x = await safe(addr, service + id);
-          if (x?.data) into[service + id] = x.data.slice(1 + id.length / 2).map(hex2).join('');
-          silent = x ? 0 : silent + 1;
-          if (x?.nrc === 0x11 || silent === 4) break; // servicio inexistente o módulo callado
-        }
-      }
-      showModules(); keep();
+      note(`${what}: ${label(addr)}, ${i + 1} de ${list.length}…`); bar.value = from + (to - from) * i / list.length;
+      await aim(addr); await task(addr, out.found[addr]); showModules(); keep();
     }
-    out.complete = true;
+  };
+  const readAll = async (hits, a, b, c) => {
+    await each(hits, 'Códigos', a, b, (addr, m) => readModuleCodes(addr, m, safe));
+    await each(hits, 'Versiones y datos', b, c, (addr, m) => readModuleData(addr, m, safe));
+  };
+  await readAll(await discover(FIRST, 0, .04), .04, .16, .8);
+  await readAll(await discover(rest, .8, .97), .97, .98, 1);
+  out.complete = true;
 });
+async function readModuleCodes(addr, m, safe) {
+  m.nrc = {};
+  // Hay módulos que solo aceptan ciertas máscaras de estado.
+  for (const cmd of ['1902FF', '190209', '190208']) {
+    const x = await safe(addr, cmd);
+    if (x?.data) {
+      m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
+      for (let k = 3; k + 4 <= x.data.length; k += 4) {
+        const [a, b, type, st] = x.data.slice(k, k + 4), code = `${dtc(a, b)}-${hex2(type)}`;
+        if ((a || b) && st & 0x0D && !m.codes.some(c => c.code === code)) m.codes.push({code, status: st});
+      }
+      return;
+    }
+    m.nrc[cmd] = x?.nrc ?? null;
+    if (!x || x.nrc === 0x11) break;
+  }
+  const x = await safe(addr, '1800FF00');
+  if (!x?.data) { m.nrc['1800FF00'] = x?.nrc ?? null; return; }
+  m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
+  for (let k = 2; k + 3 <= x.data.length; k += 3) if (x.data[k] || x.data[k + 1]) m.codes.push({code: dtc(x.data[k], x.data[k + 1]), status: x.data[k + 2], kwp: true});
+}
+async function readModuleData(addr, m, safe) {
+  const group = async (service, ids, into, giveUp) => {
+    let no = 0;
+    for (const id of ids) {
+      const x = await safe(addr, service + id);
+      if (x?.data) { into[service + id] = x.data.slice(1 + id.length / 2).map(hex2).join(''); no = 0; continue; }
+      if (!x || x.nrc === 0x11) return false; // callado o servicio inexistente
+      if (++no >= giveUp) break;
+    }
+    return true;
+  };
+  if (await group('22', IDENT, m.ident, 99)) for (const ids of DATA) if (!await group('22', ids, m.data, 2)) break;
+  await group('21', Array.from({length: 16}, (_, k) => hex2(k + 1)), m.data, 3);
+  if (!Object.keys(m.ident).length) await group('1A', ['80', '90', '91'], m.ident, 99);
+}
+
 function showModules() {
   const out = session?.modules;
   if (!out) { $('mods').replaceChildren(); return; }
   const list = Object.entries(out.found);
-  if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda completa' : 'Búsqueda interrumpida'}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
+  if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda terminada' : 'La búsqueda se interrumpió y quedó incompleta'}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
   $('mods').replaceChildren(...list.map(([addr, m]) => {
     const li = document.createElement('li'), title = document.createElement('strong');
     title.textContent = `${m.name || 'Módulo'} (${addr})`; li.append(title);
@@ -810,6 +861,55 @@ async function start(open, demo) {
   } finally { busy = false; }
 }
 
+/* ---------- Envío en vivo a un repositorio privado ----------
+   El código es público: la llave la escribe el dueño y solo vive en su navegador.
+   Cada envío es un archivo nuevo con lo que falta, así una red mala no pierde ni repite datos. */
+const LIVE = 'https://api.github.com/repos/Javierchik/lector-obd-datos';
+let token = null, sending = false, sent = null, nextSend = 0;
+try { token = localStorage.getItem('obd-token'); } catch {}
+const liveNote = t => { $('liveNote').textContent = t; };
+function liveUi() { $('liveOff').hidden = !!token; $('liveStop').hidden = !token; if (token) liveNote('Encendido. Los datos se envían al conectar con el carro.'); }
+const github = (path, options = {}) => withTimeout(fetch(LIVE + path, {...options, cache: 'no-store',
+  headers: {Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}}), 30000, 'GitHub');
+const base64 = text => { let out = ''; for (const b of new TextEncoder().encode(text)) out += String.fromCharCode(b); return btoa(out); };
+async function sendPart() {
+  if (!token || sending || !session || session.demo || session.restored || Date.now() < nextSend) return;
+  if (sent?.of !== session) sent = {of: session, n: 0, samples: 0, log: 0, rest: ''};
+  const {samples, log: lines, ...rest} = session, body = JSON.stringify(rest);
+  const upTo = {samples: samples.length, log: lines.length};
+  if (upTo.samples === sent.samples && upTo.log === sent.log && body === sent.rest) return;
+  sending = true;
+  const mine = sent, name = `${String(mine.n).padStart(4, '0')}.json`, folder = session.started.slice(0, 19).replace(/[:T]/g, '-');
+  const part = JSON.stringify({part: mine.n, ...rest, samples: samples.slice(mine.samples, upTo.samples), log: lines.slice(mine.log, upTo.log)});
+  try {
+    const res = await github(`/contents/sesiones/${folder}/${name}`, {method: 'PUT', body: JSON.stringify({message: `Sesión ${folder}, parte ${mine.n}`, content: base64(part)})});
+    // 422 por "sha": ese archivo ya existe, o sea que el envío anterior sí llegó aunque se perdió la respuesta.
+    // Se avanza solo el número, y el contenido se reenvía completo en la parte siguiente.
+    const exists = res.status === 422 && /sha/i.test(await res.clone().text());
+    if (!res.ok && !exists) throw new Error({401: 'la llave no es válida o venció', 403: 'la llave no tiene permiso de escritura', 404: 'la llave no tiene acceso al repositorio'}[res.status] || `GitHub respondió ${res.status}`);
+    mine.n++;
+    if (res.ok) { Object.assign(mine, upTo, {rest: body}); liveNote(`Enviando en vivo. Último envío: ${new Date().toLocaleTimeString('es')}.`); }
+    nextSend = Date.now() + 20000;
+  } catch (e) { nextSend = Date.now() + 30000; liveNote(`No se pudo enviar: ${e.message}. Los datos siguen aquí y se reintenta solo.`); }
+  finally { sending = false; }
+}
+setInterval(sendPart, 2000);
+$('liveOn').onclick = async () => {
+  const typed = $('token').value.trim();
+  if (!typed) return liveNote('Pega primero la llave.');
+  token = typed; $('liveOn').disabled = true; liveNote('Comprobando la llave…');
+  try {
+    const res = await github('');
+    if (!res.ok) throw new Error(res.status === 401 ? 'La llave no es válida o venció.' : 'La llave no tiene acceso al repositorio lector-obd-datos.');
+    if (!(await res.json()).private) throw new Error('El repositorio lector-obd-datos no es privado. No se envió nada.');
+    try { localStorage.setItem('obd-token', token); } catch {}
+    $('token').value = ''; liveUi(); nextSend = 0;
+  } catch (e) { token = null; liveNote(e.message); }
+  $('liveOn').disabled = false;
+};
+$('liveStop').onclick = () => { token = null; try { localStorage.removeItem('obd-token'); } catch {} liveUi(); liveNote('Apagado. La llave se borró de este navegador.'); };
+liveUi();
+
 /* ---------- Exportar ---------- */
 const json = () => JSON.stringify(session);
 const fileName = () => `obd-${session.demo ? 'demo-' : ''}${session.started.slice(0, 19).replace(/[:T]/g, '-')}.json`;
@@ -840,7 +940,7 @@ $('reread').onclick = async () => { $('reread').disabled = $('findMods').disable
 try {
   const old = JSON.parse(localStorage.getItem('obd-last'));
   if (old?.format === 'obd-session-1') {
-    session = old; setUi(false); renderScan(); showModules();
+    session = {...old, restored: true}; setUi(false); renderScan(); showModules();
     $('count').textContent = `Sesión anterior del ${new Date(old.started).toLocaleString('es')}, con ${old.samples.length} lecturas. Compártela antes de conectar de nuevo: la siguiente la reemplaza.`;
   }
 } catch {}
