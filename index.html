@@ -83,6 +83,11 @@ summary{min-height:44px;padding:10px 0;font-weight:600}
   <details id="testsBox" hidden><summary>Pruebas internas del carro</summary><dl id="tests"></dl></details>
   <button id="rescan" disabled>Leer todo otra vez</button>
 
+  <h2>Otros módulos del carro</h2>
+  <p id="modNote" class="soft">Busca ABS, airbag, carrocería, tablero y otros, y lee sus códigos, versiones y datos. Tarda unos minutos y pausa los sensores en vivo. Hazlo estacionado, en P y con la pantalla encendida.</p>
+  <button id="findMods" disabled>Buscar módulos</button>
+  <ul id="mods"></ul>
+
   <h2>Guardar la sesión</h2>
   <p id="count" class="soft">Todavía no hay datos.</p>
   <div class="row">
@@ -107,8 +112,8 @@ const withTimeout = (promise, ms, what) => {
 /* ---------- Sesión y registro ---------- */
 let session, polling = false, elm = null, busy = false, lastBuilt = 0;
 function newSession(demo) {
-  session = {format: 'obd-session-1', page: 3, demo, started: new Date().toISOString(), adapter: {}, vin: null,
-    supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
+  session = {format: 'obd-session-1', page: 4, demo, started: new Date().toISOString(), adapter: {}, vin: null,
+    supported: {}, codes: null, freeze: null, misfireColumns: ['ms', 'cylinder', 'thisCycle', 'average10'], misfire: [], misfireRaw: {}, scan: null, modules: null, sampleColumns: ['ms', 'pid', 'value'], samples: [], log: []};
 }
 const t0 = () => Date.now() - Date.parse(session.started);
 function log(text) {
@@ -370,8 +375,8 @@ function showReady(d) {
 }
 let scanning = false;
 async function scan() {
-  if (scanning) return;
-  scanning = true; $('rescan').disabled = true;
+  if (scanning || paused) return;
+  scanning = true; $('findMods').disabled = true; $('rescan').disabled = true;
   const mine = elm, out = {at: new Date().toISOString(), complete: false, mode01: {}, mode06: {}, mode09: {}};
   session.scan = out;
   try {
@@ -390,7 +395,7 @@ async function scan() {
     }
     out.complete = true;
   } catch (e) { log(`lectura completa: ${e.message}`); }
-  finally { scanning = false; if (elm === mine) { $('rescan').disabled = false; renderScan(); keep(); } }
+  finally { scanning = false; if (elm === mine) { $('rescan').disabled = $('findMods').disabled = false; renderScan(); keep(); } }
 }
 function renderScan() {
   const out = session.scan;
@@ -414,11 +419,129 @@ function renderScan() {
   $('testsBox').hidden = !$('tests').children.length;
 }
 
+/* ---------- Otros módulos: UDS y KWP, solo servicios de lectura ----------
+   3E presencia, 19 y 18 leer códigos, 22 y 21 leer datos. Nunca 10 (sesión), 11 (reinicio),
+   14 (borrar), 27 (seguridad), 2E (escribir), 2F (accionar) ni 31 (rutinas). */
+const READ_ONLY = ['3E', '19', '18', '22', '21'];
+const MODULES = {'7E0': 'Motor', '7E1': 'Transmisión', '7D1': 'ABS y estabilidad', '7D2': 'Airbag', '7D4': 'Dirección eléctrica', '7D0': 'Radar frontal', '7C4': 'Cámara frontal',
+  '7A0': 'Carrocería', '7A5': 'Llave inteligente', '7C6': 'Tablero', '7B3': 'Climatización', '770': 'Caja de fusibles inteligente'};
+const range = (from, to) => Array.from({length: to - from + 1}, (_, i) => (from + i).toString(16).toUpperCase().padStart(4, '0'));
+const IDENT = ['F100', 'F187', 'F18B', 'F18C', 'F190', 'F191', 'F193', 'F195', 'F197', 'F1A0'];
+const DATA = [...range(0x0100, 0x010A), ...range(0xB001, 0xB006), ...range(0xC001, 0xC00F), ...range(0xE001, 0xE00A)];
+let paused = false, pollIdle = true;
+// Respuesta del módulo a una lectura: {data} si contestó, {nrc} si la rechazó, null si calló.
+async function query(addr, cmd) {
+  if (!READ_ONLY.includes(cmd.slice(0, 2))) throw new Error(`Servicio no permitido: ${cmd}`);
+  const sid = parseInt(cmd.slice(0, 2), 16), from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
+  for (let tries = 0; tries < 2; tries++) {
+    const got = messages(await elm.send(cmd, 8000)).filter(m => m.ecu === from).map(m => m.data);
+    const ok = got.find(d => d[0] === sid + 0x40);
+    if (ok) return {data: ok};
+    const no = got.find(d => d[0] === 0x7F && d[1] === sid);
+    if (!no) return null;
+    if (no[2] !== 0x78) return {nrc: no[2]}; // 78 = "espera": se intenta una vez más
+  }
+  return {nrc: 0x78};
+}
+async function findModules() {
+  if (!elm || scanning || paused) return;
+  if (session.demo) { $('modNote').textContent = 'La demostración no incluye otros módulos.'; return; }
+  if (headerLen !== 3) { $('modNote').textContent = 'Esta búsqueda no admite el tipo de red de este carro.'; return; }
+  const mine = elm, note = t => { $('modNote').textContent = t; };
+  const speed = (await ask('010D').catch(() => []))[0]?.data[0];
+  if (elm !== mine) return;
+  if (speed !== 0) { note('No empecé la búsqueda: necesito confirmar que el carro está detenido.'); return; }
+  paused = true;
+  for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = true;
+  const out = {at: new Date().toISOString(), complete: false, found: {}};
+  session.modules = out;
+  let timeouts = 0;
+  const safe = async (addr, cmd) => {
+    if (elm !== mine) throw new Error('Desconectado');
+    try { const x = await query(addr, cmd); timeouts = 0; return x; }
+    catch (e) { if (mine.dead || ++timeouts > 3) throw e; return null; }
+  };
+  try {
+    while (!pollIdle) await sleep(50);
+    for (const c of ['ATST19', 'ATCF700', 'ATCM700']) await elm.send(c);
+    const addrs = Array.from({length: 256}, (_, i) => 0x700 + i).filter(a => !(a & 8) && a < 0x7F0).map(a => a.toString(16).toUpperCase());
+    for (const [i, addr] of addrs.entries()) {
+      note(`Buscando módulos: ${i + 1} de ${addrs.length}. Encontrados: ${Object.keys(out.found).length}.`);
+      await elm.send(`ATSH${addr}`);
+      const hit = await safe(addr, '3E00');
+      if (hit) out.found[addr] = {name: MODULES[addr] || null, codes: null, ident: {}, data: {}};
+    }
+    await elm.send('ATST64');
+    const list = Object.keys(out.found);
+    for (const [i, addr] of list.entries()) {
+      const m = out.found[addr], from = (parseInt(addr, 16) + 8).toString(16).toUpperCase();
+      const say = what => note(`Módulo ${i + 1} de ${list.length} (${m.name || addr}): ${what}…`);
+      // El control de flujo debe ir al módulo elegido; sin esto se cortan las respuestas largas.
+      for (const c of [`ATSH${addr}`, `ATCRA${from}`, `ATFCSH${addr}`, 'ATFCSD300000', 'ATFCSM1']) await elm.send(c);
+      say('códigos');
+      let x = await safe(addr, '1902FF');
+      if (x?.data) {
+        m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
+        for (let k = 3; k + 4 <= x.data.length; k += 4) {
+          const [a, b, type, st] = x.data.slice(k, k + 4);
+          if ((a || b) && st & 0x0D) m.codes.push({code: `${dtc(a, b)}-${hex2(type)}`, status: st});
+        }
+      } else {
+        m.codesNrc = x?.nrc ?? null;
+        x = await safe(addr, '1800FF00');
+        if (x?.data) {
+          m.rawCodes = x.data.map(hex2).join(''); m.codes = [];
+          for (let k = 2; k + 3 <= x.data.length; k += 3) if (x.data[k] || x.data[k + 1]) m.codes.push({code: dtc(x.data[k], x.data[k + 1]), status: x.data[k + 2], kwp: true});
+        }
+      }
+      showModules();
+      say('versiones y datos');
+      for (const [service, ids, into] of [['22', IDENT, m.ident], ['22', DATA, m.data], ['21', Array.from({length: 16}, (_, k) => hex2(k + 1)), m.data]]) {
+        let silent = 0;
+        for (const id of ids) {
+          x = await safe(addr, service + id);
+          if (x?.data) into[service + id] = x.data.slice(1 + id.length / 2).map(hex2).join('');
+          silent = x ? 0 : silent + 1;
+          if (x?.nrc === 0x11 || silent === 4) break; // servicio inexistente o módulo callado
+        }
+      }
+      showModules(); keep();
+    }
+    out.complete = true;
+  } catch (e) { log(`módulos: ${e.message}`); }
+  if (elm === mine && !mine.dead) {
+    // Reinicia el adaptador para quitar los filtros antes de volver a los sensores.
+    try {
+      await elm.send('ATZ', 8000);
+      for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH1', `ATSP${session.adapter.protocol}`]) await elm.send(c);
+      await elm.send('0100', 30000);
+    } catch (e) { log(`reinicio: ${e.message}`); if (elm === mine) notice('El adaptador no volvió a los sensores. Desconecta y conecta otra vez.'); }
+  }
+  paused = false; showModules(); keep();
+  if (elm === mine) for (const id of ['findMods', 'reread', 'rescan']) $(id).disabled = false;
+}
+function showModules() {
+  const out = session.modules;
+  if (!out) return;
+  const list = Object.entries(out.found);
+  if (!paused) $('modNote').textContent = `${out.complete ? 'Búsqueda completa' : 'Búsqueda interrumpida'}: ${list.length} ${list.length === 1 ? 'módulo respondió' : 'módulos respondieron'}. Los nombres son los habituales en Kia, sin confirmar en este carro.`;
+  $('mods').replaceChildren(...list.map(([addr, m]) => {
+    const li = document.createElement('li'), title = document.createElement('strong');
+    title.textContent = `${m.name || 'Módulo'} (${addr})`; li.append(title);
+    const line = (text, cls) => { const d = document.createElement('div'); d.textContent = text; if (cls) d.className = cls; li.append(d); };
+    if (!m.codes) line('No entregó sus códigos.', 'soft');
+    else if (!m.codes.length) line('Sin códigos activos, pendientes ni guardados.');
+    else m.codes.forEach(c => { line(c.code, 'code'); line(c.kwp ? `Estado ${hex2(c.status)}` : [c.status & 1 && 'activo', c.status & 4 && 'pendiente', c.status & 8 && 'confirmado'].filter(Boolean).join(', '), 'soft'); });
+    line(`${Object.keys(m.ident).length} identificaciones y ${Object.keys(m.data).length} bloques de datos`, 'soft');
+    return li;
+  }));
+}
+
 /* ---------- Copia en este navegador, por si la página se recarga ---------- */
 let nextSave = 0;
 function keep() {
   nextSave = Date.now() + 10000;
-  if (!session || session.demo || !(session.samples.length || session.scan)) return;
+  if (!session || session.demo || !(session.samples.length || session.scan || session.modules)) return;
   try { localStorage.setItem('obd-last', JSON.stringify({...session, samples: session.samples.slice(-60000)})); }
   catch (e) { nextSave = Date.now() + 60000; log(`copia local: ${e.name}`); }
 }
@@ -428,11 +551,14 @@ async function poll(list) {
   let turn = 0, misses = 0, quiet = false;
   const mine = elm;
   while (polling && elm === mine) {
+    if (paused) { pollIdle = true; await sleep(100); continue; }
+    pollIdle = false;
     const batch = [...fast, ...[mid, slow].filter(x => x.length).map(x => x[turn % x.length])];
     turn++;
     if (!batch.length) return;
     for (const pid of batch) {
       if (!polling || elm !== mine) return;
+      if (paused) break;
       try {
         const [first] = await ask('01' + pid);
         const [, , bytes, , formula] = PIDS[pid];
@@ -577,7 +703,7 @@ async function decodeVin() {
 /* ---------- Flujo ---------- */
 function setUi(on) {
   for (const id of ['connect', 'any', 'demo']) $(id).hidden = on;
-  $('stop').hidden = !on; $('reread').disabled = !on; $('rescan').disabled = !on || scanning;
+  $('stop').hidden = !on; $('reread').disabled = !on; $('rescan').disabled = $('findMods').disabled = !on || scanning || paused;
   const has = !!session?.log.length;
   for (const id of ['share', 'copy', 'download']) $(id).disabled = !has;
 }
@@ -667,11 +793,12 @@ $('demo').onclick = () => start(async () => openDemo(), true);
 $('stop').onclick = disconnect;
 $('decode').onclick = decodeVin;
 $('rescan').onclick = scan;
-$('reread').onclick = async () => { $('reread').disabled = true; await readCodes().then(readFreeze).then(() => readMisfire(true)).catch(e => notice(e.message)); $('reread').disabled = !elm; };
+$('findMods').onclick = findModules;
+$('reread').onclick = async () => { $('reread').disabled = $('findMods').disabled = true; await readCodes().then(readFreeze).then(() => readMisfire(true)).catch(e => notice(e.message)); $('reread').disabled = !elm; $('findMods').disabled = !elm || scanning; };
 try {
   const old = JSON.parse(localStorage.getItem('obd-last'));
   if (old?.format === 'obd-session-1') {
-    session = old; setUi(false); renderScan();
+    session = old; setUi(false); renderScan(); showModules();
     $('count').textContent = `Sesión anterior del ${new Date(old.started).toLocaleString('es')}, con ${old.samples.length} lecturas. Compártela antes de conectar de nuevo: la siguiente la reemplaza.`;
   }
 } catch {}
